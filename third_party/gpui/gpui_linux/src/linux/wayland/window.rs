@@ -11,11 +11,12 @@ use calloop::ping::Ping;
 use collections::{FxHashMap, HashMap};
 use futures::channel::oneshot::Receiver;
 
+use anyhow::Context as _;
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
-    Proxy,
+    Connection, Proxy,
     protocol::{wl_callback, wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
@@ -551,6 +552,7 @@ pub struct WaylandWindowStatePtr {
     callbacks: Rc<RefCell<Callbacks>>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
+    native_views: Rc<super::WaylandNativeViews>,
 }
 
 impl WaylandWindowState {
@@ -774,6 +776,10 @@ pub enum ImeInput {
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         self.0.frame_loop.set(FrameLoop::Parked);
+        self.0.native_views.detach_all();
+        if let Some(surface) = NonNull::new(self.0.surface().id().as_ptr().cast::<c_void>()) {
+            super::forget_shell(surface);
+        }
 
         let mut state = self.0.state.borrow_mut();
         let surface_id = state.surface.id();
@@ -869,6 +875,35 @@ impl WaylandWindow {
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
 
         let frame_ping = globals.frame_ping.clone();
+        let native_views = super::WaylandNativeViews::new(
+            Connection::from_backend(
+                surface
+                    .backend()
+                    .upgrade()
+                    .context("the Wayland connection closed")?,
+            ),
+            surface.clone(),
+            globals.subcompositor.clone(),
+            globals.qh.clone(),
+            super::attached_host(),
+        );
+        let shell = match (
+            surface_state.xdg_surface(),
+            NonNull::new(surface.id().as_ptr().cast::<c_void>()),
+        ) {
+            (Some(xdg_surface), Some(surface_ptr)) => {
+                NonNull::new(xdg_surface.id().as_ptr().cast::<c_void>()).map(|xdg_surface| {
+                    super::WaylandShellSurfaces {
+                        surface: surface_ptr,
+                        xdg_surface,
+                        toplevel: surface_state.toplevel().and_then(|toplevel| {
+                            NonNull::new(toplevel.id().as_ptr().cast::<c_void>())
+                        }),
+                    }
+                })
+            }
+            _ => None,
+        };
         let this = Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
@@ -886,7 +921,11 @@ impl WaylandWindow {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
+            native_views,
         });
+        if let Some(shell) = shell {
+            super::remember_shell(shell);
+        }
 
         // Kick things off
         surface.commit();
@@ -931,6 +970,10 @@ impl WaylandWindowStatePtr {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub(crate) fn native_keyboard(&self) -> bool {
+        self.native_views.has_keyboard()
     }
 
     pub fn add_child(&self, child: ObjectId, blocking: bool) {
@@ -2040,6 +2083,22 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().should_close = Some(callback);
     }
 
+    unsafe fn attach_native_view(
+        &self,
+        id: gpui::NativeViewId,
+        view: NonNull<c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        self.0.native_views.attach(id, view)
+    }
+
+    fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
+        self.0.native_views.set_focused(id);
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
+        self.0.native_views.set_focused_callback(callback);
+    }
+
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         self.0.callbacks.borrow_mut().close = Some(callback);
     }
@@ -2084,6 +2143,8 @@ impl PlatformWindow for WaylandWindow {
             return false;
         }
 
+        self.0.native_views.set_scale(state.scale);
+        let placed = self.0.native_views.place(scene);
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         if state.pending_frame_callback.is_none() {
@@ -2091,6 +2152,9 @@ impl PlatformWindow for WaylandWindow {
             state.pending_frame_callback = Some(callback);
         }
         let drew = renderer.draw(scene);
+        if placed && !drew {
+            state.surface.commit();
+        }
         if drew {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);

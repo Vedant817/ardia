@@ -29,11 +29,13 @@
 #include "ardia/linux/ac_linux_launch_config.h"
 #include "ardia/linux/ac_linux_launch_urls.h"
 #include "ardia/linux/ac_linux_tab_sleep.h"
+#include "ardia/linux/ac_linux_wayland_host.h"
 #include "ardia/linux/ac_linux_x11_host.h"
 #include "ardia/linux/public/ardia_engine_api.h"
 #include "base/auto_reset.h"
 #include "base/callback_list.h"
 #include "base/command_line.h"
+#include "base/environment.h"
 #include "base/containers/span.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
@@ -142,6 +144,7 @@ extern std::unique_ptr<BrowserFrameView> (*g_ardia_linux_frame_view)(
     BrowserView* browser_view);
 extern void (*g_ardia_linux_before_shutdown)();
 extern bool (*g_ardia_linux_defer_quit)();
+extern const char* (*g_ardia_linux_window_class)(const BrowserWindowInterface*);
 
 namespace ardiacore {
 
@@ -155,21 +158,32 @@ using linux_app::CreateLinuxHostedFrameView;
 using linux_app::DeviceScaleForBrowser;
 using linux_app::FocusedX11Window;
 using linux_app::FocusX11PageWindow;
+using linux_app::ForgetWaylandHost;
 using linux_app::FormatDecimalUint64;
 using linux_app::FrameRect;
+using linux_app::HideWaylandPage;
 using linux_app::HideX11PageWindow;
+using linux_app::InstallWaylandHooks;
+using linux_app::IsRunningOnWayland;
 using linux_app::IsRunningOnX11;
 using linux_app::LinuxDisplayInfo;
 using linux_app::LinuxFdWatchRegistry;
 using linux_app::ParkX11PageWindow;
 using linux_app::ParseDecimalUint64;
 using linux_app::QuestionExchange;
+using linux_app::RememberWaylandHost;
 using linux_app::ReparentX11WindowToRoot;
 using linux_app::ScaleFrameRect;
 using linux_app::SelectEngineApiTable;
+using linux_app::SetWaylandPageKeyboard;
+using linux_app::ShowWaylandPageInParent;
 using linux_app::ShowX11PageInParent;
 using linux_app::TableSelection;
 using linux_app::ValidateWindowSurface;
+using linux_app::WaylandHooks;
+using linux_app::WaylandHostFromSurface;
+using linux_app::WaylandPageHasKeyboard;
+using linux_app::WaylandPageSurfaceOf;
 using linux_app::WindowGeometry;
 using linux_app::X11WindowExists;
 using linux_app::X11WindowGeometry;
@@ -178,6 +192,16 @@ using linux_app::X11WindowIsDescendantOf;
 using linux_app::X11WindowOf;
 
 constexpr char kOfferedPrefix[] = "ardiacore:";
+constexpr char kHostedPageWindowClass[] = "ardia-hosted-page";
+constexpr char kSharedWaylandDisplaySwitch[] = "ardia-shared-wayland-display";
+constexpr char kWaylandFellBackSwitch[] = "ardia-wayland-fell-back";
+
+const char* HostedPageWindowClass(const BrowserWindowInterface* browser) {
+  return browser && browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
+                 IsRunningOnWayland()
+             ? kHostedPageWindowClass
+             : nullptr;
+}
 constexpr base::TimeDelta kOfferDeadline = base::Seconds(30);
 constexpr base::TimeDelta kTerminateCheckInterval = base::Seconds(30);
 constexpr net::CertStatus kCertErrorMask =
@@ -757,6 +781,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
           KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
     }
     g_ardia_linux_hosts_normal_windows = true;
+    g_ardia_linux_window_class = &HostedPageWindowClass;
     g_ardia_linux_frame_view = &CreateLinuxHostedFrameView;
     g_ardia_linux_before_shutdown = &StopLinuxAppHost;
     g_ardia_linux_defer_quit = []() { return TheHost().DeferQuitIfAsked(); };
@@ -770,6 +795,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
 
     g_ardia_linux_hosts_normal_windows = true;
+    g_ardia_linux_window_class = &HostedPageWindowClass;
     g_ardia_linux_frame_view = &CreateLinuxHostedFrameView;
     g_ardia_linux_before_shutdown = &StopLinuxAppHost;
     g_ardia_linux_defer_quit = []() { return TheHost().DeferQuitIfAsked(); };
@@ -822,9 +848,15 @@ class LinuxAppHost : public BrowserCollectionObserver,
 
     TheLifecycle().BeginStart(std::this_thread::get_id());
     ac_engine_set_event_sink(&LinuxAppHost::OnEngineServiceEvent, nullptr);
+    if (IsRunningOnWayland()) {
+      WaylandHooks hooks;
+      hooks.after_dispatch = &LinuxAppHost::OnWaylandDispatched;
+      InstallWaylandHooks(hooks);
+    }
 
     const int32_t status = CallIntoApp(start_fn, selection.table);
     if (status != ARDIA_APP_START_OK) {
+      InstallWaylandHooks(WaylandHooks());
       TheLifecycle().FinishStart(false);
       fd_watches_.StopAll();
       ac_engine_set_event_sink(nullptr, nullptr);
@@ -867,6 +899,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       CallIntoApp(stop_fn_);
     }
     TheLifecycle().FinishStop();
+    InstallWaylandHooks(WaylandHooks());
     ac_engine_set_event_sink(nullptr, nullptr);
     event_sink_ = nullptr;
     event_sink_context_ = nullptr;
@@ -909,6 +942,15 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
     question_handler_ = ask;
     question_handler_context_ = context;
+  }
+
+  static void OnWaylandDispatched() { TheHost().RunDisplayDispatch(); }
+
+  void RunDisplayDispatch() {
+    if (!display_dispatch_ || !TheLifecycle().CanDeliverCallback()) {
+      return;
+    }
+    CallIntoApp(display_dispatch_, display_dispatch_context_);
   }
 
   void SetDisplayDispatch(ArdiaEngineTask dispatch, void* context) {
@@ -995,6 +1037,14 @@ class LinuxAppHost : public BrowserCollectionObserver,
         !X11WindowExists(surface->windowHandle)) {
       return ARDIA_ENGINE_ERROR_BAD_ARGUMENT;
     }
+    if (surface->kind == ARDIA_ENGINE_SURFACE_WAYLAND) {
+      const std::optional<linux_app::WaylandHostWindow> host =
+          WaylandHostFromSurface(surface);
+      if (!host) {
+        return ARDIA_ENGINE_ERROR_BAD_ARGUMENT;
+      }
+      RememberWaylandHost(surface->windowHandle, *host);
+    }
     attached_windows_.Attach(surface->windowHandle);
     return ARDIA_ENGINE_OK;
   }
@@ -1021,6 +1071,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       hosted.parent = 0;
       hosted.app_owned_placement = false;
     }
+    ForgetWaylandHost(window_handle);
     attached_windows_.Detach(window_handle);
   }
 
@@ -1428,10 +1479,32 @@ class LinuxAppHost : public BrowserCollectionObserver,
     g_ardia_linux_defer_quit = nullptr;
     g_ardia_linux_before_shutdown = nullptr;
     ChromeDevToolsManagerDelegate::AllowBrowserToClose();
-    if (ui_task_runner_) {
-      ui_task_runner_->PostTask(
-          FROM_HERE, base::BindOnce(&chrome::CloseAllBrowsersAndQuit));
+    if (!ui_task_runner_) {
+      return;
     }
+    if (PrepareX11Relaunch()) {
+      ui_task_runner_->PostTask(FROM_HERE,
+                                base::BindOnce(&chrome::AttemptRestart));
+      return;
+    }
+    ui_task_runner_->PostTask(
+        FROM_HERE, base::BindOnce(&chrome::CloseAllBrowsersAndQuit));
+  }
+
+  static bool PrepareX11Relaunch() {
+    base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+    const std::string display =
+        base::Environment::Create()->GetVar("DISPLAY").value_or("");
+    if (!IsRunningOnWayland() || display.empty() ||
+        command_line->HasSwitch(kWaylandFellBackSwitch)) {
+      return false;
+    }
+    LOG(ERROR) << "Ardia Linux app host: starting again on X11 (XWayland)";
+    command_line->RemoveSwitch("ozone-platform");
+    command_line->RemoveSwitch(kSharedWaylandDisplaySwitch);
+    command_line->AppendSwitchASCII("ozone-platform", "x11");
+    command_line->AppendSwitch(kWaylandFellBackSwitch);
+    return true;
   }
 
   void OnClosingAllBrowsers(bool closing) {
@@ -1719,10 +1792,31 @@ class LinuxAppHost : public BrowserCollectionObserver,
       }
     }
     hosted.shown.clear();
+    if (IsRunningOnWayland()) {
+      HideWaylandPage(browser);
+      return;
+    }
     const uint32_t xid = X11WindowOf(browser);
     if (xid != 0 && (!hosted.app_owned_placement || reparent_to_root)) {
       HideX11PageWindow(xid, reparent_to_root);
     }
+  }
+
+  bool PlacePage(uint32_t page_xid,
+                 uint64_t parent,
+                 const FrameRect& rect,
+                 Browser* browser) {
+    if (parent == 0) {
+      return false;
+    }
+    if (IsRunningOnWayland()) {
+      return ShowWaylandPageInParent(browser, parent, rect.x, rect.y,
+                                     rect.width, rect.height,
+                                     DeviceScaleForBrowser(browser));
+    }
+    return parent <= 0xFFFFFFFFu &&
+           ShowX11PageInParent(page_xid, static_cast<uint32_t>(parent), rect.x,
+                               rect.y, rect.width, rect.height, browser);
   }
 
   void CreateTab(base::DictValue args, uint64_t parent, AppReply reply) {
@@ -1873,7 +1967,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       }
       return OkDict();
     }
-    if (parent == 0 || parent > 0xFFFFFFFFu) {
+    if (parent == 0 || (!IsRunningOnWayland() && parent > 0xFFFFFFFFu)) {
       return ErrorDict("no window");
     }
     HostedBrowser& hosted = found->second;
@@ -1889,7 +1983,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     const bool has_frame = args.FindDouble("width").has_value() &&
                            args.FindDouble("height").has_value();
     std::optional<FrameRect> placed_rect;
-    if (has_frame && !hosted.app_owned_placement) {
+    if (has_frame && (!hosted.app_owned_placement || IsRunningOnWayland())) {
       const bool unit_is_px = StringArg(args, "unit") == "px";
       const double scale = DeviceScaleForBrowser(browser);
       const std::optional<FrameRect> rect = ScaleFrameRect(
@@ -1900,16 +1994,11 @@ class LinuxAppHost : public BrowserCollectionObserver,
       if (!rect) {
         return ErrorDict("bad arguments");
       }
-      if (!ShowX11PageInParent(page_xid, static_cast<uint32_t>(parent), rect->x,
-                               rect->y, rect->width, rect->height, browser)) {
+      if (!PlacePage(page_xid, parent, *rect, browser)) {
         if (!hosted.shown.empty()) {
           const bool restored =
-              hosted.parent != 0 && hosted.parent <= 0xFFFFFFFFu &&
               hosted.place.width > 0 && hosted.place.height > 0 &&
-              ShowX11PageInParent(page_xid, static_cast<uint32_t>(hosted.parent),
-                                  hosted.place.x, hosted.place.y,
-                                  hosted.place.width, hosted.place.height,
-                                  browser);
+              PlacePage(page_xid, hosted.parent, hosted.place, browser);
           if (!restored) {
             HidePage(browser, hosted, false);
           }
@@ -1993,7 +2082,39 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
   }
 
+  void SetNativeKeyboard(const base::DictValue& args, uint64_t window_handle) {
+    if (!IsRunningOnWayland()) {
+      return;
+    }
+    const std::optional<uint64_t> view =
+        ParseDecimalUint64(StringArg(args, "view"));
+    for (const auto& [browser, hosted] : hosted_) {
+      const uint64_t surface = static_cast<uint64_t>(
+          reinterpret_cast<uintptr_t>(WaylandPageSurfaceOf(browser)));
+      if (view && *view != 0 && surface == *view) {
+        SetWaylandPageKeyboard(browser, true);
+        return;
+      }
+    }
+    if (view && *view != 0) {
+      return;
+    }
+    for (const auto& [browser, hosted] : hosted_) {
+      if (hosted.parent == window_handle) {
+        SetWaylandPageKeyboard(browser, false);
+      }
+    }
+  }
+
   std::string KeyboardPage() const {
+    if (IsRunningOnWayland()) {
+      for (const auto& [browser, hosted] : hosted_) {
+        if (!hosted.shown.empty() && WaylandPageHasKeyboard(browser)) {
+          return hosted.shown;
+        }
+      }
+      return std::string();
+    }
     const uint32_t focused = FocusedX11Window();
     if (focused == 0) {
       return std::string();
@@ -2154,7 +2275,9 @@ class LinuxAppHost : public BrowserCollectionObserver,
     if (method == "focus") {
       Browser* browser = BrowserOf(contents);
       const uint32_t page_xid = X11WindowOf(browser);
-      if (page_xid != 0 && !BackgroundInstance()) {
+      if (IsRunningOnWayland()) {
+        SetWaylandPageKeyboard(browser, true);
+      } else if (page_xid != 0 && !BackgroundInstance()) {
         FocusX11PageWindow(page_xid);
       }
       contents->Focus();
@@ -2314,12 +2437,16 @@ class LinuxAppHost : public BrowserCollectionObserver,
       base::DictValue result;
       if (which && *which == 0) {
         Browser* browser = BrowserOf(contents);
-        const uint32_t xid = X11WindowOf(browser);
-        if (xid != 0) {
+        const uint64_t handle =
+            IsRunningOnWayland()
+                ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                      WaylandPageSurfaceOf(browser)))
+                : X11WindowOf(browser);
+        if (handle != 0) {
           if (auto found = hosted_.find(browser); found != hosted_.end()) {
             found->second.app_owned_placement = true;
           }
-          result.Set("handle", FormatDecimalUint64(xid));
+          result.Set("handle", FormatDecimalUint64(handle));
         } else {
           result.Set("handle", base::Value());
         }
@@ -2593,6 +2720,11 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
     if (verb == "keyboard.forget") {
       keyboard_wanted_.erase(window_handle);
+      reply.SendDict(OkDict());
+      return;
+    }
+    if (verb == "keyboard.native") {
+      SetNativeKeyboard(args, window_handle);
       reply.SendDict(OkDict());
       return;
     }

@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 const USAGE = `usage: node scripts/linux/smoke-gpui.mjs (--app DIR | --package FILE) --out DIR [options]
 
-Verifies a packaged Linux GPUI Ardia build end to end under Xvfb:
+Verifies a packaged Linux GPUI Ardia build end to end under Xvfb, or natively on a headless weston with --wayland:
   1. Checks the layout (chrome, libardia_app.so, optional Resources/Extensions/ublock, no retired ardia-ui).
   2. Launches Ardia with ARDIA_BACKGROUND=1 and a scratch ARDIA_DATA_DIR under xvfb-run.
   3. Connects to <data_dir>/ArdiaControl.sock and verifies:
@@ -32,6 +32,7 @@ Options:
   --require-ubo          require Resources/Extensions/ublock/manifest.json in the runtime
   --layout-only          verify package extraction and layout only without launching Chromium
   --no-xvfb              run directly on the current DISPLAY instead of wrapping in xvfb-run
+  --wayland              run on a headless weston with no X display, letting ardia-launch choose native Wayland
   --no-sandbox           pass --no-sandbox to Ardia
   -h, --help             show this help`;
 
@@ -49,6 +50,7 @@ export function parseArgs(argv) {
     requireUbo: false,
     layoutOnly: false,
     xvfb: true,
+    wayland: false,
     noSandbox: false,
     help: false,
   };
@@ -71,6 +73,7 @@ export function parseArgs(argv) {
     } else if (flag === "--require-ubo") options.requireUbo = true;
     else if (flag === "--layout-only") options.layoutOnly = true;
     else if (flag === "--no-xvfb") options.xvfb = false;
+    else if (flag === "--wayland") options.wayland = true;
     else if (flag === "--no-sandbox") options.noSandbox = true;
     else if (flag === "-h" || flag === "--help") options.help = true;
     else throw new Error(`unknown argument ${flag}`);
@@ -349,7 +352,86 @@ export function backtraceCommand({ debuggerPath, launcher, args, xvfb }) {
     "-ex", "x/64gx $sp",
     "--args", ...target, ...args,
   ];
-  return xvfb ? ["xvfb-run", ["-a", "-s", "-screen 0 1280x1024x24", debuggerPath, ...gdbArgs]] : [debuggerPath, gdbArgs];
+  return xvfb ? ["xvfb-run", [...XVFB_ARGS, debuggerPath, ...gdbArgs]] : [debuggerPath, gdbArgs];
+}
+
+export const XVFB_ARGS = ["-a", "-s", "-screen 0 1280x1024x24"];
+export const SHARED_WAYLAND_LIBRARY = "libwayland-client.so.0";
+
+export function displayLaunch({ xvfb = true, wayland = null, noSandbox = false }, launcher, baseEnv) {
+  const env = { ...baseEnv };
+  const ardiaArgs = ["--no-onboarding"];
+  if (wayland) {
+    env.WAYLAND_DISPLAY = wayland.name;
+    env.XDG_RUNTIME_DIR = wayland.runtimeDir;
+    env.XDG_SESSION_TYPE = "wayland";
+    delete env.DISPLAY;
+    delete env.ARDIA_OZONE_PLATFORM;
+  } else {
+    env.XDG_SESSION_TYPE = "x11";
+    delete env.WAYLAND_DISPLAY;
+    ardiaArgs.push("--ozone-platform=x11");
+  }
+  if (noSandbox) ardiaArgs.push("--no-sandbox");
+  const underXvfb = xvfb && !wayland;
+  return {
+    command: underXvfb ? "xvfb-run" : launcher,
+    args: underXvfb ? [...XVFB_ARGS, launcher, ...ardiaArgs] : ardiaArgs,
+    ardiaArgs,
+    env,
+    xvfb: underXvfb,
+  };
+}
+
+export async function startWeston(runtimeDir, { command = "weston", timeoutMs = 15_000, name = `ardia-smoke-${process.pid}` } = {}) {
+  mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+  chmodSync(runtimeDir, 0o700);
+  let log = "";
+  let exitInfo = null;
+  const proc = spawn(command, ["--backend=headless", "--renderer=pixman", `--socket=${name}`, "--width=1280", "--height=1024", "--idle-time=0"], {
+    env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir },
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = once(proc, "exit").catch(() => {});
+  proc.stdout.setEncoding("utf8");
+  proc.stderr.setEncoding("utf8");
+  proc.stdout.on("data", (chunk) => {
+    log += chunk;
+  });
+  proc.stderr.on("data", (chunk) => {
+    log += chunk;
+  });
+  proc.on("exit", (code, signal) => {
+    exitInfo = { code, signal };
+  });
+  proc.on("error", (error) => {
+    exitInfo = exitInfo ?? { code: null, signal: null, error };
+  });
+  const stop = async () => {
+    if (exitInfo || !proc.pid) return;
+    for (const signal of ["SIGTERM", "SIGKILL"]) {
+      try {
+        process.kill(-proc.pid, signal);
+      } catch {
+        return;
+      }
+      await Promise.race([exited, new Promise((settle) => setTimeout(settle, 5_000).unref())]);
+      if (exitInfo) return;
+    }
+  };
+  const tail = () => log.trim().split(/\r?\n/).slice(-5).join(" | ");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (exitInfo) {
+      const why = exitInfo.error ? exitInfo.error.message : `code=${exitInfo.code}, signal=${exitInfo.signal}`;
+      throw new Error(`weston exited before serving ${name} (${why})${tail() ? `: ${tail()}` : ""}`);
+    }
+    if (existsSync(join(runtimeDir, name))) return { name, runtimeDir, stop, log: () => log };
+    await waitTick(100);
+  }
+  await stop();
+  throw new Error(`weston did not serve ${name} within ${timeoutMs} ms${tail() ? `: ${tail()}` : ""}`);
 }
 
 export function crashedBeforeSocket(exitInfo) {
@@ -653,6 +735,8 @@ export async function runSmoke(options) {
   let connected = false;
   let quitSent = false;
   let exited = null;
+  let weston = null;
+  let westonRuntime = null;
   const stdoutPath = join(outRoot, "stdout.log");
   const stderrPath = join(outRoot, "stderr.log");
   const summaryPath = join(outRoot, "smoke-gpui.md");
@@ -673,20 +757,22 @@ export async function runSmoke(options) {
       return { ok: true, results };
     }
 
+    if (options.wayland) {
+      if (!existsSync(join(layout.runtime, SHARED_WAYLAND_LIBRARY))) {
+        throw new Error(`'${layout.runtime}' has no ${SHARED_WAYLAND_LIBRARY}, so this engine can't run pages natively on Wayland`);
+      }
+      westonRuntime = mkdtempSync(join(tmpdir(), "ardia-weston-"));
+      weston = await startWeston(westonRuntime, { command: options.weston ?? "weston" });
+      results.push(`PASS  headless weston serving ${weston.name}, with no X display`);
+    }
+
     seedSession(dataDir);
     server = await startSmokeServer();
 
-    const env = { ...process.env, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, RUST_LOG: "info", XDG_SESSION_TYPE: "x11", [RUN_MARKER]: randomUUID() };
-    delete env.WAYLAND_DISPLAY;
-    const ardiaArgs = ["--no-onboarding", "--ozone-platform=x11"];
-    if (options.noSandbox) ardiaArgs.push("--no-sandbox");
+    const baseEnv = { ...process.env, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, RUST_LOG: "info", [RUN_MARKER]: randomUUID() };
+    const { command, args, ardiaArgs, env, xvfb } = displayLaunch({ xvfb: options.xvfb, wayland: weston, noSandbox: options.noSandbox }, layout.launcher, baseEnv);
 
-    const command = options.xvfb ? "xvfb-run" : layout.launcher;
-    const args = options.xvfb
-      ? ["-a", "-s", "-screen 0 1280x1024x24", layout.launcher, ...ardiaArgs]
-      : ardiaArgs;
-
-    launch = { launcher: layout.launcher, args: ardiaArgs, env, cwd: layout.runtime, xvfb: options.xvfb };
+    launch = { launcher: layout.launcher, args: ardiaArgs, env, cwd: layout.runtime, xvfb };
     proc = spawn(command, args, {
       cwd: layout.runtime,
       env,
@@ -798,6 +884,10 @@ export async function runSmoke(options) {
       if (/app start failed/i.test(text)) throw new Error("launch.log recorded an app start failure");
     }
     results.push("PASS  no app start failure in launch.log");
+    if (weston) {
+      if (/starting again on X11/.test(stderrText)) throw new Error("the app host fell back to X11 instead of running on Wayland");
+      results.push(`PASS  pages ran natively on Wayland (${weston.name})`);
+    }
     return { ok: true, results };
   } catch (error) {
     results.push(`FAIL  ${error.message}`);
@@ -827,6 +917,11 @@ export async function runSmoke(options) {
       if (client) client.close();
       if (family) await family.stop();
       if (server) await server.close().catch(() => {});
+      if (weston) {
+        writeFileSync(join(outRoot, "weston.log"), weston.log(), "utf8");
+        await weston.stop();
+      }
+      if (westonRuntime) rmSync(westonRuntime, { recursive: true, force: true });
       if (scratch) {
         try {
           rmSync(scratch, { recursive: true, force: true });

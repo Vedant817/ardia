@@ -1,6 +1,6 @@
 # Linux GPUI: native Wayland page embedding
 
-Status: proposed, waiting for the owner to choose a design (#6716, milestone L5 of #5077). Pinned to Chromium 158.0.8127.88.
+Status: design A, implemented (#6716, milestone L5 of #5077). Pinned to Chromium 158.0.8127.88.
 
 ## Today
 
@@ -31,9 +31,9 @@ GPUI keeps the `xdg_toplevel`, and each page's platform window becomes a `wl_sub
 - **A3. Tagged proxies.** Chromium tags every surface it creates with `wl_proxy_set_tag`, and `RootWindowFromWlSurface` returns null for untagged ones. GPUI ignores enter and focus on surfaces it doesn't own.
 - **A4. Hosted page window.** A `WaylandWindow` subclass, modelled on `WaylandBubble`, takes a foreign parent (`wl_surface`, `xdg_surface`, `xdg_toplevel`) from `attachWindow`. `ArdiaEngineWindowSurface` gains appended fields, gated by its `size`. `tab.show{frame}` maps to `wl_subsurface.set_position` plus a viewport size. Position applies on GPUI's next commit, so it moves atomically with GPUI's frame. The subsurface stays desync and switches to sync during interactive resize, then back.
 - **A5. Popups and dialogs.** Page `xdg_popup`s (select, menus, autofill, bubbles) are parented to the host's `xdg_surface`, offset by the page's position. Page dialogs `set_parent` to the host's toplevel. PiP and DevTools stay as their own toplevels.
-- **A6. Keyboard and IME.** A `keyboard.page` host call sets the hosted keyboard target. Chromium's `WaylandKeyboard` and `ZWPTextInputV3` then route foreign-surface focus to that page. GPUI gets first look at each key through an engine key hook (the Linux equivalent of `ArdiaAppPreTranslateMessage`), and only one side keeps `text-input-v3` enabled at a time. Unhandled page keys keep returning through `HandleLinuxAppUnhandledKey`.
+- **A6. Keyboard and IME.** A `keyboard.native` host call sets the hosted keyboard target. Chromium's `WaylandKeyboard` and `ZWPTextInputV3` then route foreign-surface focus to that page. GPUI gets first look at each key through an engine key hook (the Linux equivalent of `ArdiaAppPreTranslateMessage`), and only one side keeps `text-input-v3` enabled at a time. Unhandled page keys keep returning through `HandleLinuxAppUnhandledKey`.
 - **A7. Scale.** Each page subsurface binds `wp_fractional_scale_v1` and `wp_viewport` itself. GPUI passes frames in logical pixels.
-- **Cost.** About one Chromium patch, `chromium-linux-wayland-hosted-window.patch`, estimated at 600–900 lines: tagging, the hosted window, popup parenting, the keyboard target and the threaded-polling switch. Plus a GN change that makes libwayland shared, and a GPUI attached-Wayland backend that adopts the display with `Backend::from_foreign_display`. This is the same shape as `chromium-linux-borderless-frame.patch` and the floating-window patches.
+- **Cost.** About one Chromium patch, `chromium-linux-wayland-hosted-pages.patch`, estimated at 600–900 lines: tagging, the hosted window, popup parenting, the keyboard target and the threaded-polling switch. Plus a GN change that makes libwayland shared, and a GPUI attached-Wayland backend that adopts the display with `Backend::from_foreign_display`. This is the same shape as `chromium-linux-borderless-frame.patch` and the floating-window patches.
 
 ### B. Offscreen pages composited inside GPUI (rejected)
 
@@ -53,7 +53,7 @@ Chromium renders pages offscreen and exports DMA-BUFs, and GPUI imports them as 
 ## Implementation plan (design A)
 
 1. **Engine:** make libwayland shared (A1) and update packaging (`package.py`, `runtime_files.py`, deb, rpm, AppImage, Flatpak lists, `glibc_baseline.py`). Gate: engine CI linux-x64.
-2. **Engine:** add `chromium-linux-wayland-hosted-window.patch` (A2–A7) with Ozone unit tests in the patch's own `*_unittest.cc`. Run `engine/patches/series.py check`, then build on Engine CI.
+2. **Engine:** add `chromium-linux-wayland-hosted-pages.patch` (A2–A7) with Ozone unit tests in the patch's own `*_unittest.cc`. Run `engine/patches/series.py check`, then build on Engine CI.
 3. **Engine host:** add a Wayland branch next to `ac_linux_x11_host.cc` (`ac_linux_wayland_host.cc`) behind `attachWindow` kind `ARDIA_ENGINE_SURFACE_WAYLAND`, call `display_dispatch_`, and serve `tab.show` and focus. Python tests go in `engine/ardiacore-linux/tests`.
 4. **GPUI:** add `attached_wayland` in `third_party/gpui/gpui_linux/src/linux/wayland` (foreign display, no `WaylandSource`, dispatch from the host callback, `attach_native_view` placing subsurfaces), plus `check_display` accepting Wayland. Tests go through `crates/ardia-app-host/tests/fake_engine.rs`.
 5. **Launcher:** `ardia-launch` adds `--ozone-platform=x11` only when there is no Wayland session (`WAYLAND_DISPLAY` unset) or the engine doesn't advertise native Wayland, and an explicit flag or `ARDIA_OZONE_PLATFORM` still wins. If the app's start fails on Wayland, Ardia relaunches on X11. Covered in `ardia-launch.test.mjs`.

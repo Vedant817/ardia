@@ -308,8 +308,12 @@ jobs:
           if grep -aqs 'ArdiaAppStart' "$dir/chrome"; then
             has_loader=true
           fi
-          { echo "dir=$dir"; echo "has_loader=$has_loader"; } >> "$GITHUB_OUTPUT"
-          echo "Linux engine: $dir (libardia_app.so loader: $has_loader)"
+          has_wayland=false
+          if [ -f "$dir/libwayland-client.so.0" ] && grep -aqs 'ardia-shared-wayland-display' "$dir/chrome"; then
+            has_wayland=true
+          fi
+          { echo "dir=$dir"; echo "has_loader=$has_loader"; echo "has_wayland=$has_wayland"; } >> "$GITHUB_OUTPUT"
+          echo "Linux engine: $dir (libardia_app.so loader: $has_loader, native Wayland: $has_wayland)"
       - name: Package and verify Linux GPUI release
         id: release-build
         if: ${{ !cancelled() && steps.engine.outcome == 'success' && env.RELEASE_MODE == 'true' }}
@@ -372,6 +376,21 @@ jobs:
           node scripts/linux/smoke-gpui.mjs "${smoke_args[@]}"
           if [ -f "$RUNNER_TEMP/smoke-gpui/smoke-gpui.md" ]; then
             cat "$RUNNER_TEMP/smoke-gpui/smoke-gpui.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Smoke test GPUI on native Wayland
+        id: smoke-wayland
+        if: ${{ !cancelled() && steps.ci-package.outcome == 'success' && steps.engine.outputs.has_loader == 'true' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.engine.outputs.has_wayland }}" != true ]; then
+            echo "::notice::the nearest published Linux engine has no shared libwayland-client.so.0 (#6716); skipping the native Wayland smoke until the #6716 engine is published"
+            exit 0
+          fi
+          scripts/linux/apt-install.sh weston
+          node scripts/linux/smoke-gpui.mjs --wayland --package "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.tar.xz" --out "$RUNNER_TEMP/smoke-gpui-wayland" --expected-version "$VERSION" --require-ubo
+          if [ -f "$RUNNER_TEMP/smoke-gpui-wayland/smoke-gpui.md" ]; then
+            sed 's/^### Linux GPUI smoke$/### Linux GPUI smoke (native Wayland)/' "$RUNNER_TEMP/smoke-gpui-wayland/smoke-gpui.md" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Debian package installs
         id: deb-install
@@ -481,6 +500,7 @@ jobs:
             ${{ runner.temp }}/smoke-gpui/stdout.log
             ${{ runner.temp }}/smoke-gpui/stderr.log
             ${{ runner.temp }}/smoke-gpui/crash-backtrace.log
+            ${{ runner.temp }}/smoke-gpui-wayland
             ${{ runner.temp }}/smoke-gpui/scratch-data/logs
             ${{ runner.temp }}/linux/*.log
             ${{ runner.temp }}/linux/smoke

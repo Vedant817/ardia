@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { backtraceCommand, captureBacktrace, checkLayout, crashedBeforeSocket, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, runSmoke, statusReady, tabLoaded, watchProcessFamily } from "./smoke-gpui.mjs";
+import { backtraceCommand, captureBacktrace, checkLayout, crashedBeforeSocket, displayLaunch, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, runSmoke, startWeston, statusReady, tabLoaded, watchProcessFamily } from "./smoke-gpui.mjs";
 
 function makeTempDir(t, beforeRemoving = () => {}) {
   const dir = mkdtempSync(join(tmpdir(), "smoke-gpui-test-"));
@@ -610,4 +610,93 @@ test("a child whose readable environment lacks the run marker is never adopted",
   const family = watchProcessFamily(root, { marker: "run", table, marks, everyMs: 60_000 });
   await family.stop(200);
   assert.equal(alive(bystander.pid), true);
+});
+
+function fakeWeston(dir, body = 'touch "$XDG_RUNTIME_DIR/$name"\nexec sleep 300') {
+  const path = join(dir, "weston");
+  writeFileSync(path, `#!/usr/bin/env bash\nfor argument in "$@"; do\n  [[ "$argument" == --socket=* ]] && name="\${argument#--socket=}"\ndone\nprintf '%s\\n' "$@" > "$0.args"\n${body}\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+test("parseArgs takes --wayland", () => {
+  assert.equal(parseArgs(["--app", "/tmp/app", "--out", "/tmp/out"]).wayland, false);
+  assert.equal(parseArgs(["--app", "/tmp/app", "--out", "/tmp/out", "--wayland"]).wayland, true);
+});
+
+test("on X11 the launch pins the X11 platform and hides any Wayland session", () => {
+  const launch = displayLaunch({ xvfb: true, noSandbox: true }, "/opt/ardia/bin/ardia", { WAYLAND_DISPLAY: "wayland-0", DISPLAY: ":5", KEEP: "1" });
+  assert.equal(launch.command, "xvfb-run");
+  assert.deepEqual(launch.args, ["-a", "-s", "-screen 0 1280x1024x24", "/opt/ardia/bin/ardia", "--no-onboarding", "--ozone-platform=x11", "--no-sandbox"]);
+  assert.equal(launch.env.WAYLAND_DISPLAY, undefined);
+  assert.equal(launch.env.XDG_SESSION_TYPE, "x11");
+  assert.equal(launch.env.DISPLAY, ":5");
+  assert.equal(launch.env.KEEP, "1");
+  assert.equal(launch.xvfb, true);
+});
+
+test("on Wayland the launch has no X display and leaves the platform to the launcher", () => {
+  const launch = displayLaunch({ xvfb: true, wayland: { name: "ardia-smoke-1", runtimeDir: "/run/w" } }, "/opt/ardia/bin/ardia", { DISPLAY: ":5", ARDIA_OZONE_PLATFORM: "x11" });
+  assert.equal(launch.command, "/opt/ardia/bin/ardia");
+  assert.deepEqual(launch.args, ["--no-onboarding"]);
+  assert.equal(launch.env.WAYLAND_DISPLAY, "ardia-smoke-1");
+  assert.equal(launch.env.XDG_RUNTIME_DIR, "/run/w");
+  assert.equal(launch.env.XDG_SESSION_TYPE, "wayland");
+  assert.equal("DISPLAY" in launch.env, false);
+  assert.equal("ARDIA_OZONE_PLATFORM" in launch.env, false);
+  assert.equal(launch.xvfb, false);
+});
+
+test("weston starts headless in a private runtime folder and stops with its process group", async (t) => {
+  const dir = makeTempDir(t);
+  const runtime = join(dir, "run");
+  const weston = await startWeston(runtime, { command: fakeWeston(dir), name: "w-test" });
+  assert.equal(weston.name, "w-test");
+  assert.ok(existsSync(join(runtime, "w-test")));
+  assert.equal(statSync(runtime).mode & 0o777, 0o700);
+  const args = readFileSync(join(dir, "weston.args"), "utf8").trim().split("\n");
+  assert.ok(args.includes("--backend=headless"));
+  assert.ok(args.includes("--socket=w-test"));
+  await weston.stop();
+  await weston.stop();
+});
+
+test("a weston that exits or never serves its socket fails with what it said", async (t) => {
+  const dir = makeTempDir(t);
+  await assert.rejects(startWeston(join(dir, "a"), { command: fakeWeston(dir, "echo 'no headless backend' >&2\nexit 4"), name: "w-a" }), /weston exited before serving w-a \(code=4, signal=null\): no headless backend/);
+  await assert.rejects(startWeston(join(dir, "b"), { command: fakeWeston(dir, "exec sleep 300"), name: "w-b", timeoutMs: 300 }), /weston did not serve w-b within 300 ms/);
+  await assert.rejects(startWeston(join(dir, "c"), { command: join(dir, "missing-weston"), name: "w-c" }), /weston exited before serving w-c \(spawn .*ENOENT/);
+});
+
+test("the Wayland smoke runs Ardia on weston with no X display", async (t) => {
+  const dir = makeTempDir(t);
+  const runtime = join(dir, "app/lib/ardia");
+  const out = join(dir, "out");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, "libardia_app.so"), "so");
+  const app = fakeApp().replace("const tabs = [];", 'appendFileSync(process.argv[1] + ".env", JSON.stringify({ wayland: process.env.WAYLAND_DISPLAY ?? null, display: process.env.DISPLAY ?? null, session: process.env.XDG_SESSION_TYPE, args: process.argv.slice(2) }));\nconst tabs = [];');
+  writeFileSync(join(runtime, "chrome"), app, "utf8");
+  chmodSync(join(runtime, "chrome"), 0o755);
+  const options = { app: join(dir, "app"), pkg: null, out, expectedVersion: null, timeoutSeconds: 15, requireUbo: false, layoutOnly: false, xvfb: true, wayland: true, noSandbox: false, weston: fakeWeston(dir) };
+
+  await assert.rejects(runSmoke(options), /has no libwayland-client\.so\.0, so this engine can't run pages natively on Wayland/);
+
+  writeFileSync(join(runtime, "libwayland-client.so.0"), "so");
+  const previous = process.env.DISPLAY;
+  process.env.DISPLAY = ":99";
+  t.after(() => {
+    if (previous === undefined) delete process.env.DISPLAY;
+    else process.env.DISPLAY = previous;
+  });
+  const res = await runSmoke(options);
+  assert.equal(res.ok, true);
+  const seen = JSON.parse(readFileSync(join(runtime, "chrome.env"), "utf8"));
+  assert.match(seen.wayland, /^ardia-smoke-\d+$/);
+  assert.equal(seen.display, null);
+  assert.equal(seen.session, "wayland");
+  assert.deepEqual(seen.args, ["--no-onboarding"]);
+  const summary = readFileSync(join(out, "smoke-gpui.md"), "utf8");
+  assert.match(summary, /headless weston serving ardia-smoke-\d+, with no X display/);
+  assert.match(summary, /pages ran natively on Wayland/);
+  assert.ok(existsSync(join(out, "weston.log")));
 });

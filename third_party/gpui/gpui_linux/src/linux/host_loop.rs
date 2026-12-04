@@ -29,7 +29,15 @@ pub trait HostLoop {
     fn post_task(&self, delay: Duration, task: Box<dyn FnOnce()>);
 
     fn request_quit(&self);
+
+    fn wayland_display(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+        None
+    }
+
+    fn set_display_dispatch(&self, _dispatch: Option<Box<dyn FnMut()>>) {}
+
+    fn set_native_keyboard(&self, _window: u64, _view: Option<u64>) {}
 }
 
 pub const ATTACHED_NEEDS_X11: &str =
-    "attached mode needs X11 until #5077 L5: set DISPLAY (XWayland works)";
+    "attached mode needs X11 or a host Wayland display: set DISPLAY (XWayland works)";

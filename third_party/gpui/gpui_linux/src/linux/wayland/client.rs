@@ -38,7 +38,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -252,6 +252,7 @@ pub struct Globals {
     pub shm: wl_shm::WlShm,
     pub seat: wl_seat::WlSeat,
     pub viewporter: Option<wp_viewporter::WpViewporter>,
+    pub subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     pub fractional_scale_manager:
         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
@@ -305,6 +306,7 @@ impl Globals {
                 .bind(&qh, 1..=6, ())
                 .context("Wayland compositor does not provide xdg_wm_base")?,
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+            subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
@@ -419,6 +421,21 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     pub common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
+    host: Option<HostDisplay>,
+    pointer_native_view: Option<(Rc<super::WaylandNativeViews>, gpui::NativeViewId)>,
+}
+
+pub(crate) struct HostDisplay {
+    pub(crate) host: Rc<dyn crate::linux::HostLoop>,
+    pub(crate) connection: Connection,
+}
+
+pub(crate) enum WaylandSourceKind {
+    Socket(Option<UnixStream>),
+    Host(
+        Rc<dyn crate::linux::HostLoop>,
+        std::ptr::NonNull<std::ffi::c_void>,
+    ),
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -887,13 +904,18 @@ pub struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
 
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
-        let (loop_handle, registrations) = {
+        let (loop_handle, registrations, host) = {
             let mut state = self.0.borrow_mut();
             (
                 state.loop_handle.clone(),
                 std::mem::take(&mut state.registrations),
+                state.host.take(),
             )
         };
+        if let Some(host) = host {
+            super::set_attached_host(None);
+            host.host.set_display_dispatch(None);
+        }
         for token in registrations {
             loop_handle.remove(token);
         }
@@ -980,23 +1002,36 @@ impl WaylandConnection {
         handle: LoopHandle<'static, ()>,
         common: Rc<RefCell<LinuxCommon>>,
         environment: &GraphicalEnvironment,
-        inherited_socket: Option<UnixStream>,
+        source: WaylandSourceKind,
         activation_token: Option<String>,
     ) -> anyhow::Result<Self> {
-        let stream = match inherited_socket {
-            Some(stream) => stream,
-            None => {
-                let socket_path = wayland_socket_path(environment)?;
-                UnixStream::connect(&socket_path).with_context(|| {
-                    format!(
-                        "failed to connect to Wayland compositor at {}",
-                        socket_path.display()
-                    )
-                })?
+        let (conn, host) = match source {
+            WaylandSourceKind::Host(host, display) => {
+                let backend = unsafe {
+                    wayland_backend::client::Backend::from_foreign_display(display.as_ptr().cast())
+                };
+                (Connection::from_backend(backend), Some(host))
+            }
+            WaylandSourceKind::Socket(inherited_socket) => {
+                let stream = match inherited_socket {
+                    Some(stream) => stream,
+                    None => {
+                        let socket_path = wayland_socket_path(environment)?;
+                        UnixStream::connect(&socket_path).with_context(|| {
+                            format!(
+                                "failed to connect to Wayland compositor at {}",
+                                socket_path.display()
+                            )
+                        })?
+                    }
+                };
+                (
+                    Connection::from_socket(stream)
+                        .context("failed to connect to Wayland compositor")?,
+                    None,
+                )
             }
         };
-        let conn =
-            Connection::from_socket(stream).context("failed to connect to Wayland compositor")?;
         let (globals, mut event_queue) = registry_queue_init::<WaylandClientStatePtr>(&conn)
             .context("failed to initialize Wayland registry")?;
         let qh = event_queue.handle();
@@ -1143,6 +1178,8 @@ impl WaylandConnection {
             },
             registrations: Vec::new(),
             ime_enabled: None,
+            host: None,
+            pointer_native_view: None,
         }));
 
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -1231,6 +1268,26 @@ impl WaylandConnection {
             .context("failed to receive initial Wayland state")
             .log_err();
 
+        if let Some(host) = host {
+            let queue = Rc::new(RefCell::new(event_queue));
+            let dispatch_connection = conn.clone();
+            host.set_display_dispatch(Some(Box::new({
+                let mut client = pointer;
+                move || {
+                    if let Ok(mut queue) = queue.try_borrow_mut() {
+                        queue.dispatch_pending(&mut client).log_err();
+                    }
+                    dispatch_connection.flush().log_err();
+                }
+            })));
+            super::set_attached_host(Some(host.clone()));
+            client.0.borrow_mut().host = Some(HostDisplay {
+                host,
+                connection: conn,
+            });
+            return Ok(client);
+        }
+
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
                 let mut client = pointer;
@@ -1250,6 +1307,24 @@ impl WaylandConnection {
         let token = result.map_err(|error| anyhow::anyhow!("{description}: {error}"))?;
         self.0.borrow_mut().registrations.push(token);
         Ok(())
+    }
+
+    pub(crate) fn flush_host_display(&self) {
+        let connection = self
+            .0
+            .try_borrow()
+            .ok()
+            .and_then(|state| state.host.as_ref().map(|host| host.connection.clone()));
+        if let Some(connection) = connection {
+            connection.flush().log_err();
+        }
+    }
+
+    pub(crate) fn host_loop(&self) -> Option<Rc<dyn crate::linux::HostLoop>> {
+        self.0
+            .try_borrow()
+            .ok()
+            .and_then(|state| state.host.as_ref().map(|host| host.host.clone()))
     }
 
     pub(crate) fn has_windows(&self) -> bool {
@@ -1683,6 +1758,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
+delegate_noop!(WaylandClientStatePtr: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(WaylandClientStatePtr: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_data_device_manager::WlDataDeviceManager);
@@ -2163,6 +2240,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let Some(focused_window) = focused_window else {
                     return;
                 };
+                if focused_window.native_keyboard() {
+                    return;
+                }
 
                 let keymap_state = state.keymap_state.as_ref().unwrap();
                 let keycode = Keycode::from(key + MIN_KEYCODE);
@@ -2406,6 +2486,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
 
+                state.pointer_native_view = super::native_view_of_surface(&surface.id());
                 if let Some(window) = get_window(&mut state, &surface.id()) {
                     state.mouse_focused_window = Some(window.clone());
 
@@ -2437,6 +2518,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                state.pointer_native_view = None;
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
@@ -2528,6 +2610,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 let button = linux_button_to_gpui(button);
                 let Some(button) = button else { return };
                 if state.mouse_focused_window.is_none() {
+                    if button_state == wl_pointer::ButtonState::Pressed
+                        && let Some((views, id)) = state.pointer_native_view.clone()
+                    {
+                        drop(state);
+                        views.notify_focused(id);
+                    }
                     return;
                 }
                 match button_state {
