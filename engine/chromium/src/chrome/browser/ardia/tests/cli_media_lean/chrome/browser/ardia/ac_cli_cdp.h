@@ -28,12 +28,18 @@ struct CdpAccess {
 };
 
 inline constexpr base::TimeDelta kCdpStepDeadline = base::Seconds(10);
+inline constexpr char kCdpReplyTooLarge[] =
+    "the reply is over the most a socket line carries; ask for less";
 
 class CdpSession {
  public:
   static std::vector<std::string>& Forwarded() {
     static std::vector<std::string> forwarded;
     return forwarded;
+  }
+  static std::optional<std::string>& NextError() {
+    static std::optional<std::string> error;
+    return error;
   }
   static std::unique_ptr<CdpSession> Attach(content::WebContents*,
                                             CdpAccess,
@@ -46,6 +52,10 @@ class CdpSession {
             std::string_view = {},
             std::optional<base::TimeDelta> = kCdpStepDeadline) {
     Forwarded().emplace_back(method);
+    if (std::optional<std::string> error = std::exchange(NextError(), std::nullopt)) {
+      std::move(done).Run(base::unexpected(*error));
+      return;
+    }
     std::move(done).Run(base::DictValue().Set("data", std::string("uncapped")));
   }
   void SetEventSink(CdpEventSink) {}

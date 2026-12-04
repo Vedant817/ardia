@@ -684,7 +684,7 @@
    for (auto* tracing : protocol::TracingHandler::ForAgentHost(this)) {
      tracing->ReadyToCommitNavigation(request);
    }
-@@ -1248,4 +1268,24 @@
+@@ -1248,4 +1268,25 @@
    });
  }
 
@@ -703,9 +703,10 @@
 +
 +bool ArdiaIsCurrentDocument(RenderFrameHost* frame,
 +                            const base::UnguessableToken& document) {
-+  return frame && static_cast<RenderFrameHostImpl*>(frame)
-+                          ->GetDocumentToken()
-+                          .value() == document;
++  return frame && frame->IsActive() &&
++         static_cast<RenderFrameHostImpl*>(frame)
++                 ->GetDocumentToken()
++                 .value() == document;
 +}
 +
  }  // namespace content
