@@ -392,7 +392,7 @@ impl LinuxPlatform {
         environment.wayland_display = None;
         let backend = select_backend(WindowingModes::X11, &environment)
             .ok_or_else(|| anyhow!(ATTACHED_NEEDS_X11))?;
-        let platform = Self::attached_shell(host, WindowingModes::X11);
+        let platform = Self::attached_shell(host, WindowingModes::X11 | WindowingModes::HEADLESS);
         let startup = platform
             .startup_environment
             .borrow_mut()
@@ -433,7 +433,7 @@ impl LinuxPlatform {
 
     fn attached_shell(host: Rc<dyn HostLoop>, modes: WindowingModes) -> Rc<Self> {
         Rc::new_cyclic(|this| {
-            let mut platform = Self::new(modes | WindowingModes::HEADLESS);
+            let mut platform = Self::new(modes);
             platform.common.borrow_mut().host_driven = true;
             let event_loop = platform.event_loop.borrow_mut().take();
             let fd = event_loop

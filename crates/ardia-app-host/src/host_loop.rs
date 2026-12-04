@@ -5,15 +5,18 @@ use std::mem::offset_of;
 use std::os::fd::RawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use ardia_engine::engine_api::{
     ARDIA_ENGINE_FD_READABLE, ARDIA_ENGINE_FD_WRITABLE, ARDIA_ENGINE_OK,
     ARDIA_ENGINE_SURFACE_WAYLAND, ARDIA_ENGINE_SURFACE_X11, ArdiaEngineApi, ArdiaEngineDisplay,
-    HostCallFn, PostTaskFn, SetDisplayDispatchFn, UnwatchFdFn, WatchFdFn,
+    DetachWindowFn, HostCallFn, PostTaskFn, SetDisplayDispatchFn, UnwatchFdFn, WatchFdFn,
 };
-use gpui_platform::{ATTACHED_NEEDS_X11, FdInterest, HostLoop, HostWatch};
+use gpui_platform::{
+    ATTACHED_NEEDS_X11, FdInterest, HostLoop, HostWatch, NativeViewFrame, NativeViewNotice,
+};
+use serde_json::{Value, json};
 
 type Task = Box<dyn FnOnce()>;
 type Ready = Box<dyn FnMut()>;
@@ -40,6 +43,90 @@ impl Registry {
 thread_local! {
     static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
     static DISPLAY_DISPATCH: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    static NATIVE_NOTICES: RefCell<Option<NoticeWatch>> = const { RefCell::new(None) };
+}
+
+struct NoticeWatch {
+    table: Weak<TableLoop>,
+    notice: Box<dyn FnMut(NativeViewNotice)>,
+}
+
+pub(crate) fn parse_notice(json: &str) -> Option<NativeViewNotice> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    let page = value.get("page")?.as_str()?.parse::<u64>().ok()?;
+    if page == 0 {
+        return None;
+    }
+    match value.get("event")?.as_str()? {
+        "focused" => Some(NativeViewNotice::Focused(page)),
+        "gone" => Some(NativeViewNotice::Gone(page)),
+        _ => None,
+    }
+}
+
+pub(crate) fn notice_watch_ended(json: &str) -> bool {
+    serde_json::from_str::<Value>(json)
+        .ok()
+        .is_none_or(|value| value.get("error").is_some())
+}
+
+unsafe extern "C" fn native_notice(_context: *mut c_void, json: *const c_char) {
+    let json = if json.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(json) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let ended = notice_watch_ended(&json);
+    let notice = parse_notice(&json);
+    let watch = NATIVE_NOTICES.with(|slot| slot.try_borrow_mut().ok()?.take());
+    let Some(mut watch) = watch else {
+        return;
+    };
+    if let Some(notice) = notice
+        && catch_unwind(AssertUnwindSafe(|| (watch.notice)(notice))).is_err()
+    {
+        log::error!("a GPUI native view notice panicked on the engine's loop");
+    }
+    let table = watch.table.upgrade();
+    NATIVE_NOTICES.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && slot.is_none()
+        {
+            *slot = Some(watch);
+        }
+    });
+    if ended {
+        return;
+    }
+    if let Some(table) = table {
+        let rearm = Rc::downgrade(&table);
+        table.post_task(
+            Duration::ZERO,
+            Box::new(move || {
+                if let Some(table) = rearm.upgrade() {
+                    table.ask_for_native_notice();
+                }
+            }),
+        );
+    }
+}
+
+pub(crate) fn place_args(view: u64, placement: &NativeViewFrame) -> String {
+    json!({
+        "view": view.to_string(),
+        "x": placement.frame.x,
+        "y": placement.frame.y,
+        "width": placement.frame.width,
+        "height": placement.frame.height,
+        "clipX": placement.visible.x - placement.frame.x,
+        "clipY": placement.visible.y - placement.frame.y,
+        "clipWidth": placement.visible.width,
+        "clipHeight": placement.visible.height,
+        "scale": placement.scale,
+    })
+    .to_string()
 }
 
 unsafe extern "C" fn run_display_dispatch(_context: *mut c_void) {
@@ -163,7 +250,9 @@ pub struct TableLoop {
     wayland_display: Option<NonNull<c_void>>,
     set_display_dispatch: Option<SetDisplayDispatchFn>,
     host_call: Option<HostCallFn>,
+    detach_window: Option<DetachWindowFn>,
     stopped: Cell<bool>,
+    this: RefCell<Weak<TableLoop>>,
 }
 
 impl TableLoop {
@@ -177,15 +266,57 @@ impl TableLoop {
             );
         };
         let wayland_display = check_display(table)?;
-        Ok(Rc::new(Self {
+        let table_loop = Rc::new(Self {
             post_task,
             watch_fd,
             unwatch_fd,
             wayland_display,
             set_display_dispatch: table.set_display_dispatch,
             host_call: table.host_call,
+            detach_window: table.detach_window,
             stopped: Cell::new(false),
-        }))
+            this: RefCell::new(Weak::new()),
+        });
+        *table_loop.this.borrow_mut() = Rc::downgrade(&table_loop);
+        Ok(table_loop)
+    }
+
+    fn call_host(
+        &self,
+        verb: &str,
+        args: &str,
+        window: u64,
+        reply: unsafe extern "C" fn(*mut c_void, *const c_char),
+    ) {
+        let Some(host_call) = self.host_call else {
+            return;
+        };
+        if self.stopped.get() {
+            return;
+        }
+        let (Ok(verb), Ok(args)) = (CString::new(verb), CString::new(args)) else {
+            return;
+        };
+        unsafe {
+            host_call(
+                verb.as_ptr(),
+                args.as_ptr(),
+                window,
+                reply,
+                std::ptr::null_mut(),
+            )
+        };
+    }
+
+    fn ask_for_native_notice(&self) {
+        if self.wayland_display.is_none() {
+            return;
+        }
+        let watching =
+            NATIVE_NOTICES.with(|slot| slot.try_borrow().is_ok_and(|slot| slot.is_some()));
+        if watching {
+            self.call_host("wayland.watchPages", "{}", 0, native_notice);
+        }
     }
 
     pub fn stop(&self) {
@@ -199,6 +330,8 @@ impl TableLoop {
         }
         let dispatch = DISPLAY_DISPATCH.with(|slot| slot.try_borrow_mut().ok()?.take());
         drop(dispatch);
+        let notices = NATIVE_NOTICES.with(|slot| slot.try_borrow_mut().ok()?.take());
+        drop(notices);
         let (watches, tasks) = REGISTRY.with_borrow_mut(|registry| {
             (
                 std::mem::take(&mut registry.watches),
@@ -302,27 +435,132 @@ impl HostLoop for TableLoop {
     }
 
     fn set_native_keyboard(&self, window: u64, view: Option<u64>) {
-        let Some(host_call) = self.host_call else {
+        if window == 0 {
+            return;
+        }
+        let args = match view {
+            Some(view) => json!({ "view": view.to_string() }),
+            None => json!({ "view": null }),
+        };
+        self.call_host("keyboard.native", &args.to_string(), window, ignore_reply);
+    }
+
+    fn claim_native_key(&self, time: u32, key: u32) {
+        if self.wayland_display.is_none() {
+            return;
+        }
+        let args = json!({ "time": time, "key": key });
+        self.call_host("keyboard.claim", &args.to_string(), 0, ignore_reply);
+    }
+
+    fn place_native_view(&self, window: u64, view: u64, placement: NativeViewFrame) {
+        if window == 0 || view == 0 || self.wayland_display.is_none() {
+            return;
+        }
+        self.call_host(
+            "page.place",
+            &place_args(view, &placement),
+            window,
+            ignore_reply,
+        );
+    }
+
+    fn watch_native_views(&self, notice: Box<dyn FnMut(NativeViewNotice)>) {
+        if self.stopped.get() || self.wayland_display.is_none() {
+            return;
+        }
+        let first = NATIVE_NOTICES.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                return false;
+            };
+            let first = slot.is_none();
+            *slot = Some(NoticeWatch {
+                table: self.this.borrow().clone(),
+                notice,
+            });
+            first
+        });
+        if first {
+            self.ask_for_native_notice();
+        }
+    }
+
+    fn window_closing(&self, window: u64) {
+        let Some(detach_window) = self.detach_window else {
             return;
         };
         if self.stopped.get() || window == 0 {
             return;
         }
-        let args = match view {
-            Some(view) => format!("{{\"view\":\"{view}\"}}"),
-            None => "{\"view\":null}".to_owned(),
+        unsafe { detach_window(window) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_platform::LogicalRect;
+
+    #[test]
+    fn engine_notices_name_a_page_and_what_happened_to_it() {
+        assert_eq!(
+            parse_notice(r#"{"page":"140737","event":"focused"}"#),
+            Some(NativeViewNotice::Focused(140737))
+        );
+        assert_eq!(
+            parse_notice(r#"{"page":"9","event":"gone"}"#),
+            Some(NativeViewNotice::Gone(9))
+        );
+        for odd in [
+            r#"{"page":"0","event":"gone"}"#,
+            r#"{"page":"x","event":"gone"}"#,
+            r#"{"page":"9","event":"moved"}"#,
+            r#"{"page":9,"event":"gone"}"#,
+            "not json",
+        ] {
+            assert_eq!(parse_notice(odd), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn an_engine_error_or_garbage_ends_the_watch_and_a_notice_keeps_it() {
+        assert!(notice_watch_ended(r#"{"error":"Ardia is quitting"}"#));
+        assert!(notice_watch_ended(""));
+        assert!(!notice_watch_ended(r#"{"page":"9","event":"gone"}"#));
+    }
+
+    #[test]
+    fn a_page_is_placed_with_its_frame_and_a_clip_relative_to_that_frame() {
+        let placement = NativeViewFrame {
+            frame: LogicalRect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600,
+            },
+            visible: LogicalRect {
+                x: 110,
+                y: 20,
+                width: 300,
+                height: 600,
+            },
+            scale: 1.5,
         };
-        let (Ok(verb), Ok(args)) = (CString::new("keyboard.native"), CString::new(args)) else {
-            return;
-        };
-        unsafe {
-            host_call(
-                verb.as_ptr(),
-                args.as_ptr(),
-                window,
-                ignore_reply,
-                std::ptr::null_mut(),
-            )
-        };
+        let args: Value = serde_json::from_str(&place_args(77, &placement)).unwrap();
+        assert_eq!(args["view"], "77");
+        assert_eq!(
+            [&args["x"], &args["y"], &args["width"], &args["height"]],
+            [&json!(10), &json!(20), &json!(800), &json!(600)]
+        );
+        assert_eq!(
+            [
+                &args["clipX"],
+                &args["clipY"],
+                &args["clipWidth"],
+                &args["clipHeight"]
+            ],
+            [&json!(100), &json!(0), &json!(300), &json!(600)]
+        );
+        assert_eq!(args["scale"], 1.5);
     }
 }

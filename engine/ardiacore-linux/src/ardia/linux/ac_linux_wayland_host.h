@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 
+#include "ardia/linux/ac_linux_wayland_keys.h"
 #include "ardia/linux/public/ardia_engine_api.h"
 
 class BrowserWindowInterface;
@@ -22,6 +23,13 @@ struct WaylandHooks {
   void (*page_gone)(void* page_surface) = nullptr;
 };
 
+struct WaylandPageRect {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+};
+
 bool IsRunningOnWayland();
 void* EngineWaylandDisplay();
 std::optional<WaylandHostWindow> WaylandHostFromSurface(
@@ -37,9 +45,16 @@ bool ShowWaylandPageInParent(BrowserWindowInterface* browser,
                              int width,
                              int height,
                              double scale);
-void HideWaylandPage(BrowserWindowInterface* browser);
+bool PlaceWaylandPage(BrowserWindowInterface* browser,
+                      const WaylandPageRect& frame,
+                      const WaylandPageRect& clip_in_frame,
+                      double scale);
+bool WaylandPageAttachedTo(BrowserWindowInterface* browser, uint64_t parent);
+void HideWaylandPage(BrowserWindowInterface* browser, bool detach);
 void SetWaylandPageKeyboard(BrowserWindowInterface* browser, bool wanted);
 bool WaylandPageHasKeyboard(BrowserWindowInterface* browser);
+bool WaylandPageHasKeyboardFocus(BrowserWindowInterface* browser);
+void ClaimWaylandKey(uint32_t time, uint32_t key);
 void InstallWaylandHooks(const WaylandHooks& hooks);
 
 }

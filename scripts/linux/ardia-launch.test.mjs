@@ -154,3 +154,19 @@ test("switches after -- are positional, so they choose no platform and don't cou
   assert.deepEqual(launch(t, ["--ozone-platform=wayland", "--", "page"], { appLibrary: true }), [...SHARED, "browser --", "browser page"]);
   assert.deepEqual(launch(t, ["--", "--no-sandbox"], { command: null }), ["browser --", "browser --no-sandbox"]);
 });
+
+test("an inherited WAYLAND_SOCKET fd is a Wayland session even without WAYLAND_DISPLAY", (t) => {
+  const app = { appLibrary: true, sharedWayland: true };
+  assert.deepEqual(launch(t, [], { ...app, env: { WAYLAND_SOCKET: "3" } }), SHARED);
+  assert.deepEqual(launch(t, ["https://example.com"], { ...app, env: { WAYLAND_SOCKET: "12", XDG_SESSION_TYPE: "wayland" } }), [...SHARED, "browser https://example.com"]);
+  assert.deepEqual(launch(t, [], { ...app, env: { WAYLAND_SOCKET: "3", WAYLAND_DISPLAY: "" } }), SHARED);
+});
+
+test("a WAYLAND_SOCKET that isn't a plain fd number, an X11 session, or no shared libwayland keeps the browser on X11", (t) => {
+  const app = { appLibrary: true, sharedWayland: true };
+  for (const socket of ["", "wayland-0", "3x", "-1", " 3", "٣"]) {
+    assert.deepEqual(launch(t, [], { ...app, env: { WAYLAND_SOCKET: socket } }), ["browser --ozone-platform=x11"], JSON.stringify(socket));
+  }
+  assert.deepEqual(launch(t, [], { ...app, env: { WAYLAND_SOCKET: "3", XDG_SESSION_TYPE: "x11" } }), ["browser --ozone-platform=x11"]);
+  assert.deepEqual(launch(t, [], { appLibrary: true, env: { WAYLAND_SOCKET: "3" } }), ["browser --ozone-platform=x11"]);
+});

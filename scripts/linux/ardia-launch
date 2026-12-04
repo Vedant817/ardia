@@ -70,8 +70,10 @@ if [[ -z "${BREAKPAD_DUMP_LOCATION:-}" ]]; then
   done
 fi
 
+wayland_socket='^[0123456789]+$'
 wayland_session() {
-  [[ -n "${WAYLAND_DISPLAY:-}" && "${XDG_SESSION_TYPE:-wayland}" != x11 && -f "$here/libwayland-client.so.0" ]]
+  [[ -n "${WAYLAND_DISPLAY:-}" || "${WAYLAND_SOCKET:-}" =~ $wayland_socket ]] || return 1
+  [[ "${XDG_SESSION_TYPE:-wayland}" != x11 && -f "$here/libwayland-client.so.0" ]]
 }
 
 if [[ -f "$here/libardia_app.so" ]]; then

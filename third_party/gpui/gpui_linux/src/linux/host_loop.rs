@@ -37,6 +37,35 @@ pub trait HostLoop {
     fn set_display_dispatch(&self, _dispatch: Option<Box<dyn FnMut()>>) {}
 
     fn set_native_keyboard(&self, _window: u64, _view: Option<u64>) {}
+
+    fn claim_native_key(&self, _time: u32, _key: u32) {}
+
+    fn place_native_view(&self, _window: u64, _view: u64, _placement: NativeViewFrame) {}
+
+    fn watch_native_views(&self, _notice: Box<dyn FnMut(NativeViewNotice)>) {}
+
+    fn window_closing(&self, _window: u64) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogicalRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeViewFrame {
+    pub frame: LogicalRect,
+    pub visible: LogicalRect,
+    pub scale: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeViewNotice {
+    Focused(u64),
+    Gone(u64),
 }
 
 pub const ATTACHED_NEEDS_X11: &str =

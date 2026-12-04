@@ -62,6 +62,7 @@ pub(crate) struct Callbacks {
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
+    key_down_before_native_view: Option<Box<dyn FnMut(gpui::KeyDownEvent) -> bool>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,6 +140,7 @@ pub struct WaylandWindowState {
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
+    interactive_resize: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -633,6 +635,7 @@ impl WaylandWindowState {
             window_bounds: options.bounds,
             in_progress_configure: None,
             resize_throttle: false,
+            interactive_resize: false,
             client,
             appearance,
             handle,
@@ -776,8 +779,12 @@ pub enum ImeInput {
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         self.0.frame_loop.set(FrameLoop::Parked);
+        let surface = NonNull::new(self.0.surface().id().as_ptr().cast::<c_void>());
+        if let (Some(host), Some(surface)) = (self.0.native_views.host(), surface) {
+            host.window_closing(surface.as_ptr() as usize as u64);
+        }
         self.0.native_views.detach_all();
-        if let Some(surface) = NonNull::new(self.0.surface().id().as_ptr().cast::<c_void>()) {
+        if let Some(surface) = surface {
             super::forget_shell(surface);
         }
 
@@ -976,6 +983,46 @@ impl WaylandWindowStatePtr {
         self.native_views.has_keyboard()
     }
 
+    pub(crate) fn offer_key_before_native_view(&self, event: gpui::KeyDownEvent) -> bool {
+        let callback = self
+            .callbacks
+            .borrow_mut()
+            .key_down_before_native_view
+            .take();
+        let Some(mut callback) = callback else {
+            return false;
+        };
+        let used = callback(event);
+        let mut callbacks = self.callbacks.borrow_mut();
+        if callbacks.key_down_before_native_view.is_none() {
+            callbacks.key_down_before_native_view = Some(callback);
+        }
+        used
+    }
+
+    pub(crate) fn claim_native_key(&self, time: u32, key: u32) {
+        if let Some(host) = self.native_views.host() {
+            host.claim_native_key(time, key);
+        }
+    }
+
+    fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
+        let client = self.state.borrow().client.clone();
+        match id {
+            Some(_) => {
+                client.native_view_took_keyboard();
+                self.native_views.set_focused(id);
+            }
+            None => {
+                let had_page = self.native_views.has_keyboard();
+                self.native_views.set_focused(None);
+                if had_page {
+                    client.native_view_gave_back_keyboard();
+                }
+            }
+        }
+    }
+
     pub fn add_child(&self, child: ObjectId, blocking: bool) {
         let mut state = self.state.borrow_mut();
         state.children.insert(child, blocking);
@@ -1166,6 +1213,7 @@ impl WaylandWindowStatePtr {
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
                     // Limit interactive resizes to once per vblank
+                    state.interactive_resize = configure.resizing;
                     let throttled = configure.resizing && state.resize_throttle;
                     if throttled {
                         state.surface_state.ack_configure(serial);
@@ -2092,7 +2140,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
-        self.0.native_views.set_focused(id);
+        self.0.set_focused_native_view(id);
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(gpui::KeyDownEvent) -> bool>) {
+        self.0.callbacks.borrow_mut().key_down_before_native_view = Some(callback);
     }
 
     fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
@@ -2144,7 +2196,11 @@ impl PlatformWindow for WaylandWindow {
         }
 
         self.0.native_views.set_scale(state.scale);
-        let placed = self.0.native_views.place(scene);
+        let resync = self
+            .0
+            .native_views
+            .set_synchronized(state.interactive_resize);
+        let placed = self.0.native_views.place(scene) || resync;
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         if state.pending_frame_callback.is_none() {

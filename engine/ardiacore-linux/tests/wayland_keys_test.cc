@@ -1,0 +1,80 @@
+#include <cassert>
+#include <cstdio>
+
+#include "ardia/linux/ac_linux_wayland_keys.h"
+
+using ardiacore::linux_app::ClaimedKeys;
+using ardiacore::linux_app::PageNotice;
+using ardiacore::linux_app::PageNoticeJson;
+using ardiacore::linux_app::PageNotices;
+using ardiacore::linux_app::PagePlacement;
+using ardiacore::linux_app::PlacementClips;
+using ardiacore::linux_app::ValidPagePlacement;
+
+void TestClaimedKeysAreTakenOnce() {
+  ClaimedKeys keys;
+  assert(!keys.Take(10, 28));
+  keys.Claim(10, 28);
+  keys.Claim(10, 29);
+  assert(!keys.Take(11, 28));
+  assert(keys.Take(10, 28));
+  assert(!keys.Take(10, 28));
+  assert(keys.Take(10, 29));
+  for (uint32_t time = 0; time < ClaimedKeys::kKept + 8; ++time) {
+    keys.Claim(time, 1);
+  }
+  assert(keys.size() == ClaimedKeys::kKept);
+  assert(!keys.Take(0, 1));
+  assert(keys.Take(ClaimedKeys::kKept + 7, 1));
+  keys.Clear();
+  assert(keys.size() == 0);
+}
+
+void TestPageNoticesKeepOrderAndDropRepeatedFocus() {
+  PageNotices notices;
+  notices.Push(0, false);
+  assert(notices.size() == 0);
+  notices.Push(7, false);
+  notices.Push(7, false);
+  notices.Push(7, true);
+  notices.Push(9, false);
+  assert(notices.size() == 3);
+  std::optional<PageNotice> first = notices.Pop();
+  assert(first && first->page == 7 && !first->gone);
+  assert(PageNoticeJson(*first) == "{\"page\":\"7\",\"event\":\"focused\"}");
+  std::optional<PageNotice> second = notices.Pop();
+  assert(second && second->page == 7 && second->gone);
+  assert(PageNoticeJson(*second) == "{\"page\":\"7\",\"event\":\"gone\"}");
+  assert(notices.Pop()->page == 9);
+  assert(!notices.Pop());
+  for (uint64_t page = 1; page <= PageNotices::kKept + 5; ++page) {
+    notices.Push(page, true);
+  }
+  assert(notices.size() == PageNotices::kKept);
+  assert(notices.Pop()->page == 6);
+}
+
+void TestPlacementsClampTheClipIntoTheFrame() {
+  std::optional<PagePlacement> whole =
+      ValidPagePlacement({10, 20, 800, 600, 0, 0, 800, 600});
+  assert(whole && !PlacementClips(*whole));
+  std::optional<PagePlacement> cut =
+      ValidPagePlacement({0, 0, 800, 600, 100, -5, 1000, 300});
+  assert(cut && PlacementClips(*cut));
+  assert(cut->clip_x == 100 && cut->clip_y == 0);
+  assert(cut->clip_width == 700 && cut->clip_height == 295);
+  assert(!ValidPagePlacement({0, 0, 0, 600, 0, 0, 1, 1}));
+  assert(!ValidPagePlacement({0, 0, 800, 600, 0, 0, 0, 600}));
+  assert(!ValidPagePlacement({0, 0, 800, 600, 900, 0, 100, 600}));
+  assert(!ValidPagePlacement({0, 0, 1 << 16, 600, 0, 0, 10, 10}));
+  assert(ValidPagePlacement({0, 0, 800, 600, 0, 0, 1 << 30, 1 << 30})->clip_width ==
+         800);
+}
+
+int main() {
+  TestClaimedKeysAreTakenOnce();
+  TestPageNoticesKeepOrderAndDropRepeatedFocus();
+  TestPlacementsClampTheClipIntoTheFrame();
+  std::puts("ok");
+  return 0;
+}

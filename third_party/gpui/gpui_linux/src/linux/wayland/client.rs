@@ -1,5 +1,5 @@
 use std::{
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     hash::Hash,
     os::{
         fd::{AsRawFd, BorrowedFd, FromRawFd as _, RawFd},
@@ -421,13 +421,126 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     pub common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
+    text_input_entered: bool,
     host: Option<HostDisplay>,
     pointer_native_view: Option<(Rc<super::WaylandNativeViews>, gpui::NativeViewId)>,
 }
 
+type HostQueue = Rc<RefCell<wayland_client::EventQueue<WaylandClientStatePtr>>>;
+
 pub(crate) struct HostDisplay {
     pub(crate) host: Rc<dyn crate::linux::HostLoop>,
     pub(crate) connection: Connection,
+    queue: HostQueue,
+    flush_retry: Rc<Cell<Option<crate::linux::HostWatch>>>,
+}
+
+fn dispatch_host_queue(queue: &HostQueue, client: &WaylandClientStatePtr) {
+    let Ok(mut queue) = queue.try_borrow_mut() else {
+        return;
+    };
+    let mut client = client.clone();
+    queue.dispatch_pending(&mut client).log_err();
+}
+
+fn flush_would_block(error: &wayland_backend::client::WaylandError) -> bool {
+    matches!(
+        error,
+        wayland_backend::client::WaylandError::Io(io)
+            if io.kind() == std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn flush_host(
+    host: &Rc<dyn crate::linux::HostLoop>,
+    connection: &Connection,
+    retry: &Rc<Cell<Option<crate::linux::HostWatch>>>,
+) {
+    match connection.flush() {
+        Ok(()) => {}
+        Err(error) if flush_would_block(&error) => arm_flush_retry(host, connection, retry),
+        Err(error) => log::error!("flushing the shared Wayland display: {error}"),
+    }
+}
+
+fn arm_flush_retry(
+    host: &Rc<dyn crate::linux::HostLoop>,
+    connection: &Connection,
+    retry: &Rc<Cell<Option<crate::linux::HostWatch>>>,
+) {
+    if retry.get().is_some() {
+        return;
+    }
+    let fd = connection.backend().poll_fd().as_raw_fd();
+    let weak_host = Rc::downgrade(host);
+    let callback_connection = connection.clone();
+    let callback_retry = retry.clone();
+    let watch = host.watch_fd(
+        fd,
+        crate::linux::FdInterest {
+            readable: false,
+            writable: true,
+        },
+        Box::new(move || {
+            let Some(host) = weak_host.upgrade() else {
+                return;
+            };
+            match callback_connection.flush() {
+                Err(error) if flush_would_block(&error) => {}
+                result => {
+                    result.log_err();
+                    if let Some(watch) = callback_retry.take() {
+                        let unwatch_host = host.clone();
+                        host.post_task(
+                            Duration::ZERO,
+                            Box::new(move || unwatch_host.unwatch(watch)),
+                        );
+                    }
+                }
+            }
+        }),
+    );
+    match watch {
+        Ok(watch) => retry.set(Some(watch)),
+        Err(error) => log::error!("the host can't tell GPUI when Wayland is writable: {error:#}"),
+    }
+}
+
+pub(crate) fn mapped_wayland_clients(maps: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(_range), Some(_perms), Some(_offset), Some(_device), Some(inode)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let path = fields.collect::<Vec<_>>().join(" ");
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if inode == "0" || !name.starts_with("libwayland-client.so") {
+            continue;
+        }
+        if !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+pub(crate) fn ensure_one_wayland_client() -> anyhow::Result<()> {
+    let maps = std::fs::read_to_string("/proc/self/maps")
+        .context("reading /proc/self/maps to check which libwayland-client is loaded")?;
+    let loaded = mapped_wayland_clients(&maps);
+    anyhow::ensure!(
+        loaded.len() <= 1,
+        "more than one libwayland-client is loaded ({}), so the app can't share the engine's Wayland display",
+        loaded.join(", ")
+    );
+    Ok(())
 }
 
 pub(crate) enum WaylandSourceKind {
@@ -763,6 +876,46 @@ impl WaylandClientStatePtr {
         if let Some(text_input) = &state.text_input {
             text_input.disable();
             text_input.commit();
+        }
+    }
+
+    pub(crate) fn native_view_took_keyboard(&self) {
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let Ok(mut state) = client.try_borrow_mut() else {
+            return;
+        };
+        state.repeat.current_id += 1;
+        state.repeat.current_keycode = None;
+        if let Some(compose) = state.compose_state.as_mut() {
+            compose.reset();
+        }
+        state.pre_edit_text = None;
+        state.ime_pre_edit = None;
+        state.composing = false;
+        if state.ime_enabled == Some(true) {
+            state.ime_enabled = Some(false);
+            if let Some(text_input) = &state.text_input {
+                text_input.disable();
+                text_input.commit();
+            }
+        }
+    }
+
+    pub(crate) fn native_view_gave_back_keyboard(&self) {
+        let entered = self
+            .0
+            .upgrade()
+            .and_then(|client| {
+                client
+                    .try_borrow()
+                    .ok()
+                    .map(|state| state.text_input_entered)
+            })
+            .unwrap_or(false);
+        if entered {
+            self.enable_ime();
         }
     }
 
@@ -1178,6 +1331,7 @@ impl WaylandConnection {
             },
             registrations: Vec::new(),
             ime_enabled: None,
+            text_input_entered: false,
             host: None,
             pointer_native_view: None,
         }));
@@ -1269,21 +1423,28 @@ impl WaylandConnection {
             .log_err();
 
         if let Some(host) = host {
-            let queue = Rc::new(RefCell::new(event_queue));
-            let dispatch_connection = conn.clone();
+            ensure_one_wayland_client()?;
+            let queue: HostQueue = Rc::new(RefCell::new(event_queue));
+            let flush_retry = Rc::new(Cell::new(None));
             host.set_display_dispatch(Some(Box::new({
-                let mut client = pointer;
+                let queue = queue.clone();
+                let client = pointer.clone();
+                let host = Rc::downgrade(&host);
+                let connection = conn.clone();
+                let flush_retry = flush_retry.clone();
                 move || {
-                    if let Ok(mut queue) = queue.try_borrow_mut() {
-                        queue.dispatch_pending(&mut client).log_err();
+                    dispatch_host_queue(&queue, &client);
+                    if let Some(host) = host.upgrade() {
+                        flush_host(&host, &connection, &flush_retry);
                     }
-                    dispatch_connection.flush().log_err();
                 }
             })));
             super::set_attached_host(Some(host.clone()));
             client.0.borrow_mut().host = Some(HostDisplay {
                 host,
                 connection: conn,
+                queue,
+                flush_retry,
             });
             return Ok(client);
         }
@@ -1310,14 +1471,22 @@ impl WaylandConnection {
     }
 
     pub(crate) fn flush_host_display(&self) {
-        let connection = self
-            .0
-            .try_borrow()
-            .ok()
-            .and_then(|state| state.host.as_ref().map(|host| host.connection.clone()));
-        if let Some(connection) = connection {
-            connection.flush().log_err();
-        }
+        let host = self.0.try_borrow().ok().and_then(|state| {
+            state.host.as_ref().map(|host| {
+                (
+                    host.host.clone(),
+                    host.connection.clone(),
+                    host.queue.clone(),
+                    host.flush_retry.clone(),
+                )
+            })
+        });
+        let Some((host, connection, queue, flush_retry)) = host else {
+            return;
+        };
+        let client = WaylandClientStatePtr(Rc::downgrade(&self.0));
+        dispatch_host_queue(&queue, &client);
+        flush_host(&host, &connection, &flush_retry);
     }
 
     pub(crate) fn host_loop(&self) -> Option<Rc<dyn crate::linux::HostLoop>> {
@@ -2220,9 +2389,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             }
             wl_keyboard::Event::Key {
                 serial,
+                time,
                 key,
                 state: WEnum::Value(key_state),
-                ..
             } => {
                 if key_state == wl_keyboard::KeyState::Pressed {
                     let focused_surface = state
@@ -2240,13 +2409,29 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let Some(focused_window) = focused_window else {
                     return;
                 };
-                if focused_window.native_keyboard() {
-                    return;
-                }
-
                 let keymap_state = state.keymap_state.as_ref().unwrap();
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
+
+                if focused_window.native_keyboard() {
+                    let keystroke = (key_state == wl_keyboard::KeyState::Pressed
+                        && !keysym.is_modifier_key())
+                    .then(|| keystroke_from_xkb(keymap_state, state.modifiers, keycode));
+                    state.repeat.current_id += 1;
+                    state.repeat.current_keycode = None;
+                    drop(state);
+                    if let Some(keystroke) = keystroke {
+                        let event = KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        };
+                        if focused_window.offer_key_before_native_view(event) {
+                            focused_window.claim_native_key(time, key);
+                        }
+                    }
+                    return;
+                }
 
                 match key_state {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
@@ -2320,7 +2505,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     let state = client.borrow();
                                     let is_repeating = id == state.repeat.current_id
                                         && state.repeat.current_keycode.is_some()
-                                        && state.keyboard_focused_window.is_some();
+                                        && state
+                                            .keyboard_focused_window
+                                            .as_ref()
+                                            .is_some_and(|window| !window.native_keyboard());
 
                                     if !is_repeating || rate == 0 {
                                         return TimeoutAction::Drop;
@@ -2374,10 +2562,18 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             zwp_text_input_v3::Event::Enter { .. } => {
+                state.text_input_entered = true;
+                let page_has_keyboard = state
+                    .keyboard_focused_window
+                    .as_ref()
+                    .is_some_and(|window| window.native_keyboard());
                 drop(state);
-                this.enable_ime();
+                if !page_has_keyboard {
+                    this.enable_ime();
+                }
             }
             zwp_text_input_v3::Event::Leave { .. } => {
+                state.text_input_entered = false;
                 drop(state);
                 this.disable_ime();
             }
@@ -3298,6 +3494,39 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn one_libwayland_client_mapped_in_many_segments_counts_once() {
+        let maps = "\
+7f00-7f10 r--p 00000000 08:01 4242 /opt/ardia/lib/ardia/libwayland-client.so.0
+7f10-7f20 r-xp 00010000 08:01 4242 /opt/ardia/lib/ardia/libwayland-client.so.0
+7f20-7f30 rw-p 00000000 00:00 0
+7f30-7f40 r-xp 00000000 08:01 77 /usr/lib/x86_64-linux-gnu/libwayland-cursor.so.0.22.0
+7f40-7f50 r-xp 00000000 08:01 78 /usr/lib/x86_64-linux-gnu/libwayland-egl.so.1
+";
+        assert_eq!(
+            mapped_wayland_clients(maps),
+            vec!["/opt/ardia/lib/ardia/libwayland-client.so.0".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_second_libwayland_client_is_reported() {
+        let maps = "\
+7f00-7f10 r-xp 00000000 08:01 4242 /opt/ardia/lib/ardia/libwayland-client.so.0
+7f10-7f20 r-xp 00000000 08:01 99 /usr/lib/x86_64-linux-gnu/libwayland-client.so.0.22.0
+7f20-7f30 r-xp 00000000 08:01 100 /tmp/with space/libwayland-client.so.0
+";
+        assert_eq!(
+            mapped_wayland_clients(maps),
+            vec![
+                "/opt/ardia/lib/ardia/libwayland-client.so.0".to_owned(),
+                "/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.22.0".to_owned(),
+                "/tmp/with space/libwayland-client.so.0".to_owned(),
+            ]
+        );
+        assert!(mapped_wayland_clients("garbage\n\n").is_empty());
+    }
 
     #[test]
     fn rejects_required_globals_below_supported_versions() {

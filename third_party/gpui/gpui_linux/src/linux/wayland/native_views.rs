@@ -5,9 +5,10 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     rc::{Rc, Weak},
+    time::Duration,
 };
 
-use gpui::{NativeViewId, PaintNativeView, Scene};
+use gpui::{Bounds, NativeViewId, PaintNativeView, ScaledPixels, Scene};
 use gpui_util::ResultExt as _;
 use wayland_backend::client::ObjectId;
 use wayland_client::{
@@ -15,7 +16,9 @@ use wayland_client::{
     protocol::{wl_subcompositor, wl_subsurface, wl_surface},
 };
 
-use crate::linux::{HostLoop, WaylandClientStatePtr};
+use crate::linux::{
+    HostLoop, LogicalRect, NativeViewFrame, NativeViewNotice, WaylandClientStatePtr,
+};
 
 const PARKED_POSITION: i32 = -1_000_000;
 
@@ -29,11 +32,49 @@ thread_local! {
 }
 
 pub(crate) fn set_attached_host(host: Option<Rc<dyn HostLoop>>) {
+    if let Some(host) = &host {
+        watch_host_notices(host);
+    }
     HOST.with_borrow_mut(|slot| *slot = host);
 }
 
 pub(crate) fn attached_host() -> Option<Rc<dyn HostLoop>> {
     HOST.with_borrow(|slot| slot.clone())
+}
+
+fn watch_host_notices(host: &Rc<dyn HostLoop>) {
+    let poster = Rc::downgrade(host);
+    host.watch_native_views(Box::new(move |notice| {
+        let Some(host) = poster.upgrade() else {
+            return;
+        };
+        host.post_task(Duration::ZERO, Box::new(move || handle_notice(notice)));
+    }));
+}
+
+pub(crate) fn handle_notice(notice: NativeViewNotice) {
+    match notice {
+        NativeViewNotice::Focused(surface) => {
+            if let Some((views, id)) = owner_of(surface as usize) {
+                views.notify_focused(id);
+            }
+        }
+        NativeViewNotice::Gone(surface) => {
+            if let Some((views, id)) = owner_of(surface as usize) {
+                views.detach(id);
+            }
+            OWNERS.with_borrow_mut(|owners| {
+                owners.remove(&(surface as usize));
+            });
+        }
+    }
+}
+
+fn owner_of(key: usize) -> Option<(Rc<WaylandNativeViews>, NativeViewId)> {
+    OWNERS.with_borrow(|owners| {
+        let (views, id) = owners.get(&key)?;
+        Some((views.upgrade()?, *id))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,10 +103,54 @@ pub(crate) fn forget_shell(surface: NonNull<c_void>) {
 pub(crate) fn native_view_of_surface(
     surface: &ObjectId,
 ) -> Option<(Rc<WaylandNativeViews>, NativeViewId)> {
-    let key = surface.as_ptr() as usize;
-    OWNERS.with_borrow(|owners| {
-        let (views, id) = owners.get(&key)?;
-        Some((views.upgrade()?, *id))
+    owner_of(surface.as_ptr() as usize)
+}
+
+pub(crate) fn logical_rect(bounds: Bounds<ScaledPixels>, scale: f32) -> Option<LogicalRect> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let edge = |value: f32| {
+        let logical = (value / scale).round();
+        logical
+            .is_finite()
+            .then(|| logical.clamp(i32::MIN as f32, i32::MAX as f32) as i32)
+    };
+    let left = edge(bounds.origin.x.0)?;
+    let top = edge(bounds.origin.y.0)?;
+    let right = edge((bounds.origin.x + bounds.size.width).0)?;
+    let bottom = edge((bounds.origin.y + bounds.size.height).0)?;
+    Some(LogicalRect {
+        x: left,
+        y: top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    })
+}
+
+pub(crate) fn native_view_frame(
+    native_view: &PaintNativeView,
+    scale: f32,
+) -> Option<NativeViewFrame> {
+    placement_of(native_view.bounds, native_view.content_mask.bounds, scale)
+}
+
+fn placement_of(
+    bounds: Bounds<ScaledPixels>,
+    mask: Bounds<ScaledPixels>,
+    scale: f32,
+) -> Option<NativeViewFrame> {
+    let frame = logical_rect(bounds, scale)?;
+    let visible = logical_rect(bounds.intersect(&mask), scale)?;
+    if frame.width <= 0 || frame.height <= 0 || visible.width <= 0 || visible.height <= 0 {
+        return None;
+    }
+    Some(NativeViewFrame {
+        frame,
+        visible,
+        scale,
     })
 }
 
@@ -73,7 +158,7 @@ struct AttachedView {
     id: NativeViewId,
     key: usize,
     subsurface: Option<wl_subsurface::WlSubsurface>,
-    position: Option<(i32, i32)>,
+    placement: Option<NativeViewFrame>,
 }
 
 pub(crate) struct WaylandNativeViews {
@@ -87,6 +172,7 @@ pub(crate) struct WaylandNativeViews {
     focused: Cell<Option<NativeViewId>>,
     focused_callback: Cell<Option<FocusedCallback>>,
     scale: Cell<f32>,
+    synchronized: Cell<bool>,
 }
 
 struct WaylandNativeViewAttachment {
@@ -121,7 +207,12 @@ impl WaylandNativeViews {
             focused: Cell::new(None),
             focused_callback: Cell::new(None),
             scale: Cell::new(1.0),
+            synchronized: Cell::new(false),
         })
+    }
+
+    fn window_handle(&self) -> u64 {
+        self.parent.id().as_ptr() as usize as u64
     }
 
     pub(crate) fn set_scale(&self, scale: f32) {
@@ -138,6 +229,10 @@ impl WaylandNativeViews {
         self.focused.get().is_some()
     }
 
+    pub(crate) fn host(&self) -> Option<&Rc<dyn HostLoop>> {
+        self.host.as_ref()
+    }
+
     pub(crate) fn attach(
         self: &Rc<Self>,
         id: NativeViewId,
@@ -149,10 +244,7 @@ impl WaylandNativeViews {
             log::error!("a GPUI window can't host its own surface");
             return None;
         }
-        let previous = OWNERS.with_borrow(|owners| owners.get(&key).cloned());
-        if let Some((owner, previous_id)) = previous
-            && let Some(owner) = owner.upgrade()
-        {
+        if let Some((owner, previous_id)) = owner_of(key) {
             owner.detach(previous_id);
         }
         self.detach(id);
@@ -164,13 +256,17 @@ impl WaylandNativeViews {
             .map_err(|error| anyhow::anyhow!("{error:?}"))
             .log_err()?;
         let subsurface = subcompositor.get_subsurface(&surface, &self.parent, &self.qh, ());
-        subsurface.set_desync();
+        if self.synchronized.get() {
+            subsurface.set_sync();
+        } else {
+            subsurface.set_desync();
+        }
         subsurface.set_position(PARKED_POSITION, PARKED_POSITION);
         self.views.borrow_mut().push(AttachedView {
             id,
             key,
             subsurface: Some(subsurface),
-            position: None,
+            placement: None,
         });
         OWNERS.with_borrow_mut(|owners| {
             owners.insert(key, (Rc::downgrade(self), id));
@@ -184,13 +280,18 @@ impl WaylandNativeViews {
 
     pub(crate) fn detach(&self, id: NativeViewId) {
         let removed = {
-            let mut views = self.views.borrow_mut();
+            let Ok(mut views) = self.views.try_borrow_mut() else {
+                log::error!("a native view detached while its window was placing views");
+                return;
+            };
             let Some(index) = views.iter().position(|attached| attached.id == id) else {
                 return;
             };
             views.remove(index)
         };
-        self.stacked.borrow_mut().retain(|stacked| *stacked != id);
+        if let Ok(mut stacked) = self.stacked.try_borrow_mut() {
+            stacked.retain(|stacked| *stacked != id);
+        }
         if self.focused.get() == Some(id) {
             self.set_focused(None);
         }
@@ -219,35 +320,72 @@ impl WaylandNativeViews {
         !self.views.borrow().is_empty()
     }
 
+    pub(crate) fn set_synchronized(&self, synchronized: bool) -> bool {
+        if self.synchronized.replace(synchronized) == synchronized {
+            return false;
+        }
+        for attached in self.views.borrow().iter() {
+            if let Some(subsurface) = &attached.subsurface {
+                if synchronized {
+                    subsurface.set_sync();
+                } else {
+                    subsurface.set_desync();
+                }
+            }
+        }
+        !self.views.borrow().is_empty()
+    }
+
     pub(crate) fn place(&self, scene: &Scene) -> bool {
         if self.views.borrow().is_empty() {
             return false;
         }
         let scale = self.scale.get();
         let mut shown_order = Vec::new();
-        let mut positions = Vec::new();
+        let mut placements = Vec::new();
         for native_view in scene.attached_native_views() {
             if shown_order.contains(&native_view.id) {
                 continue;
             }
-            if let Some(position) = logical_origin(native_view, scale) {
+            let known = self
+                .views
+                .borrow()
+                .iter()
+                .any(|attached| attached.id == native_view.id);
+            if !known {
+                continue;
+            }
+            if let Some(placement) = native_view_frame(native_view, scale) {
                 shown_order.push(native_view.id);
-                positions.push((native_view.id, position));
+                placements.push((native_view.id, placement));
             }
         }
         let mut changed = false;
+        let mut to_report = Vec::new();
         for attached in self.views.borrow_mut().iter_mut() {
-            let position = positions
+            let placement = placements
                 .iter()
                 .find(|(id, _)| *id == attached.id)
-                .map(|(_, position)| *position);
-            if attached.position != position {
-                attached.position = position;
-                let (x, y) = position.unwrap_or((PARKED_POSITION, PARKED_POSITION));
-                if let Some(subsurface) = &attached.subsurface {
-                    subsurface.set_position(x, y);
-                }
-                changed = true;
+                .map(|(_, placement)| *placement);
+            if attached.placement == placement {
+                continue;
+            }
+            attached.placement = placement;
+            let (x, y) = placement.map_or((PARKED_POSITION, PARKED_POSITION), |placement| {
+                (placement.visible.x, placement.visible.y)
+            });
+            if let Some(subsurface) = &attached.subsurface {
+                subsurface.set_position(x, y);
+            }
+            if let Some(placement) = placement {
+                to_report.push((attached.key as u64, placement));
+            }
+            changed = true;
+        }
+        if let Some(host) = &self.host {
+            let window = self.window_handle();
+            for (view, placement) in to_report {
+                host.place_native_view(window, view, placement);
             }
         }
         if *self.stacked.borrow() != shown_order {
@@ -280,15 +418,15 @@ impl WaylandNativeViews {
                 .find(|attached| attached.id == id)
                 .map(|attached| attached.key as u64)
         });
-        host.set_native_keyboard(self.parent.id().as_ptr() as usize as u64, view);
+        host.set_native_keyboard(self.window_handle(), view);
     }
 
     pub(crate) fn notify_focused(&self, id: NativeViewId) {
         if self.focused.get() == Some(id) {
             return;
         }
-        self.focused.set(Some(id));
         let Some(mut callback) = self.focused_callback.take() else {
+            self.focused.set(Some(id));
             return;
         };
         callback(id);
@@ -297,20 +435,114 @@ impl WaylandNativeViews {
     }
 }
 
-fn logical_origin(native_view: &PaintNativeView, scale: f32) -> Option<(i32, i32)> {
-    let bounds = native_view.bounds;
-    if bounds
-        .intersect(&native_view.content_mask.bounds)
-        .is_empty()
-    {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        }
     }
-    let x = (bounds.origin.x.0 / scale).round();
-    let y = (bounds.origin.y.0 / scale).round();
-    (x.is_finite() && y.is_finite()).then(|| {
-        (
-            x.clamp(i32::MIN as f32, i32::MAX as f32) as i32,
-            y.clamp(i32::MIN as f32, i32::MAX as f32) as i32,
+
+    fn view(
+        page: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+    ) -> (Bounds<ScaledPixels>, Bounds<ScaledPixels>) {
+        (page, mask)
+    }
+
+    fn native_view_frame(
+        (page, mask): (Bounds<ScaledPixels>, Bounds<ScaledPixels>),
+        scale: f32,
+    ) -> Option<NativeViewFrame> {
+        placement_of(page, mask, scale)
+    }
+
+    #[test]
+    fn a_page_inside_its_mask_is_placed_whole_at_its_logical_frame() {
+        let placed = native_view_frame(
+            view(
+                bounds(200.0, 100.0, 1600.0, 1200.0),
+                bounds(0.0, 0.0, 4000.0, 4000.0),
+            ),
+            2.0,
         )
-    })
+        .unwrap();
+        let whole = LogicalRect {
+            x: 100,
+            y: 50,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(placed.frame, whole);
+        assert_eq!(placed.visible, whole);
+    }
+
+    #[test]
+    fn a_page_cut_by_its_mask_shows_only_the_overlap() {
+        let placed = native_view_frame(
+            view(
+                bounds(0.0, 0.0, 800.0, 600.0),
+                bounds(100.0, 50.0, 300.0, 1000.0),
+            ),
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(
+            placed.frame,
+            LogicalRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(
+            placed.visible,
+            LogicalRect {
+                x: 100,
+                y: 50,
+                width: 300,
+                height: 550
+            }
+        );
+    }
+
+    #[test]
+    fn a_page_outside_its_mask_or_with_no_size_is_parked() {
+        assert!(
+            native_view_frame(
+                view(
+                    bounds(0.0, 0.0, 800.0, 600.0),
+                    bounds(900.0, 0.0, 100.0, 100.0)
+                ),
+                1.0
+            )
+            .is_none()
+        );
+        assert!(
+            native_view_frame(
+                view(bounds(0.0, 0.0, 0.4, 600.0), bounds(0.0, 0.0, 100.0, 100.0)),
+                1.0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn edges_round_once_so_a_fractional_scale_never_opens_a_gap() {
+        let left = logical_rect(bounds(0.0, 0.0, 301.0, 10.0), 1.25).unwrap();
+        let right = logical_rect(bounds(301.0, 0.0, 300.0, 10.0), 1.25).unwrap();
+        assert_eq!(left.x + left.width, right.x);
+        assert_eq!(
+            logical_rect(bounds(0.0, 0.0, 10.0, 10.0), 0.0)
+                .unwrap()
+                .width,
+            10
+        );
+        assert!(logical_rect(bounds(f32::NAN, 0.0, 10.0, 10.0), 1.0).is_none());
+    }
 }

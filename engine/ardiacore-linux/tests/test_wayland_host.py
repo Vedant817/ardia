@@ -1,0 +1,55 @@
+import pathlib
+import re
+import unittest
+
+from support import compile_and_run
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+LINUX = ROOT / 'src/ardia/linux'
+REPO = ROOT.parents[1]
+PATCH = REPO / 'engine/patches/chromium-linux-wayland-hosted-pages.patch'
+
+
+def added_lines(patch_text, path):
+    section = re.search(r'^\+\+\+ b/' + re.escape(path) + r'\n(.*?)(?=^--- |\Z)', patch_text, re.S | re.M)
+    assert section, f'{path} is not in the patch'
+    return '\n'.join(line[1:] for line in section.group(1).splitlines() if line.startswith('+'))
+
+
+class WaylandHostTests(unittest.TestCase):
+    def test_claimed_keys_page_notices_and_placements(self):
+        output = compile_and_run(self, 'wayland-keys', [ROOT / 'tests/wayland_keys_test.cc'])
+        self.assertEqual(output, 'ok\n')
+
+    def test_the_engine_answers_every_call_the_app_makes_on_wayland(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        for verb in ('keyboard.claim', 'wayland.watchPages', 'page.place', 'keyboard.native'):
+            self.assertIn(f'verb == "{verb}"', host, verb)
+
+    def test_a_page_is_shown_inactive_only_after_it_is_attached_and_sized(self):
+        source = (LINUX / 'ac_linux_wayland_host.cc').read_text()
+        body = source[source.index('bool ShowWaylandPageInParent('):]
+        body = body[:body.index('\n}\n')]
+        attach = body.index('ArdiaWaylandHostedAttach(')
+        bounds = body.index('SetBoundsInPixels(')
+        show = body.index('ShowInactiveIfHidden(browser)')
+        self.assertLess(attach, bounds)
+        self.assertLess(bounds, show)
+        helper = source[source.index('bool ShowInactiveIfHidden('):]
+        helper = helper[:helper.index('\n}\n')]
+        self.assertIn('window->ShowInactive();', helper)
+        self.assertIn('return window->IsVisible();', helper)
+
+    def test_the_shared_display_is_advertised_only_with_threaded_polling(self):
+        platform = added_lines(PATCH.read_text(), 'ui/ozone/platform/wayland/ozone_platform_wayland.cc')
+        self.assertNotRegex(platform, r'^\s*SetArdiaWaylandConnection\(connection_\.get\(\)\);\s*$')
+        self.assertIn('shares_display', platform)
+
+    def test_a_popup_with_no_hosted_parent_fails_instead_of_crashing(self):
+        popup = added_lines(PATCH.read_text(), 'ui/ozone/platform/wayland/host/xdg_popup.cc')
+        self.assertIn('return false;', popup)
+        self.assertIn('host_xdg_surface()', popup)
+
+
+if __name__ == '__main__':
+    unittest.main()
