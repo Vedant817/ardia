@@ -38897,7 +38897,7 @@ index add390f1b6de5030c97b5e41bbb5bcc98cc7e63a..0c789d57a5819c02616cf5888e07b939
          Arc::new(HeadlessAtlas::default())
 diff --git a/third_party/gpui/gpui_linux/src/linux/host_loop.rs b/third_party/gpui/gpui_linux/src/linux/host_loop.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a77df832c41ab22b134c1f9c810b3323d4f0721f
+index 0000000000000000000000000000000000000000..6d47d6150de32a1facaa28412a1ec6912d0ad7c5
 --- /dev/null
 +++ b/third_party/gpui/gpui_linux/src/linux/host_loop.rs
 @@ -0,0 +1,80 @@
@@ -38949,7 +38949,7 @@ index 0000000000000000000000000000000000000000..a77df832c41ab22b134c1f9c810b3323
 +
 +    fn window_closing(&self, _window: u64) {}
 +
-+    fn native_view_attached(&self, _window: u64, _view: u64, _attached: bool) {}
++    fn native_view_attached(&self, _window: u64, _view: u64, _generation: u64, _attached: bool) {}
 +}
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39405,7 +39405,7 @@ index cbc962bcffe742c4a2f7ba84906eaf68aa3ff77d..6786124ff5e41b3df7164ae4f4aebe7b
  use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
  
 diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/client.rs b/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
-index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d3403a2ba 100644
+index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..8daf03407eee35a4a8b8a60cdbbd7d12d0e077ec 100644
 --- a/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
 +++ b/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
 @@ -1,5 +1,5 @@
@@ -39894,7 +39894,17 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                  drop(state);
                  this.disable_ime();
              }
-@@ -2315,6 +2616,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+@@ -2304,6 +2605,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+                 let Some(window) = state.keyboard_focused_window.clone() else {
+                     return;
+                 };
++                if window.native_keyboard() {
++                    return;
++                }
+ 
+                 if let Some(commit_text) = text {
+                     drop(state);
+@@ -2315,6 +2619,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                                  modifiers: Modifiers::default(),
                                  key: commit_text.clone(),
                                  key_char: Some(commit_text),
@@ -39902,7 +39912,19 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                              },
                              is_held: false,
                              prefer_character_input: false,
-@@ -2403,6 +2705,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2334,6 +2639,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+                 let Some(window) = state.keyboard_focused_window.clone() else {
+                     return;
+                 };
++                if window.native_keyboard() {
++                    state.ime_pre_edit = None;
++                    state.composing = false;
++                    return;
++                }
+ 
+                 if let Some(text) = state.ime_pre_edit.take() {
+                     drop(state);
+@@ -2403,6 +2713,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                  state.mouse_location = Some(position);
                  state.button_pressed = None;
  
@@ -39910,7 +39932,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                  if let Some(window) = get_window(&mut state, &surface.id()) {
                      state.mouse_focused_window = Some(window.clone());
  
-@@ -2434,6 +2737,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2434,6 +2745,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                  }
              }
              wl_pointer::Event::Leave { .. } => {
@@ -39918,7 +39940,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                  if let Some(focused_window) = state.mouse_focused_window.clone() {
                      let input = PlatformInput::MouseExited(MouseExitEvent {
                          position: state.mouse_location.unwrap(),
-@@ -2525,10 +2829,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2525,10 +2837,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                  let button = linux_button_to_gpui(button);
                  let Some(button) = button else { return };
                  if state.mouse_focused_window.is_none() {
@@ -39942,7 +39964,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                          if let Some(window) = state.keyboard_focused_window.clone() {
                              if state.composing && state.text_input.is_some() {
                                  drop(state);
-@@ -2706,6 +3023,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2706,6 +3031,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                  modifiers: state.modifiers,
                                  touch_phase: TouchPhase::Moved,
                                  source: ScrollSource::Pointer,
@@ -39950,7 +39972,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                              });
                              drop(state);
                              window.handle_input(input);
-@@ -2719,6 +3037,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2719,6 +3045,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                              modifiers: state.modifiers,
                              touch_phase: TouchPhase::Moved,
                              source: ScrollSource::Pointer,
@@ -39958,7 +39980,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                          });
                          drop(state);
                          window.handle_input(input);
-@@ -2766,7 +3085,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+@@ -2766,7 +3093,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
          match event {
              zwp_pointer_gesture_pinch_v1::Event::Begin {
                  serial: _,
@@ -39967,7 +39989,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                  surface: _,
                  fingers: _,
              } => {
-@@ -2776,11 +3095,12 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+@@ -2776,11 +3103,12 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                      delta: 0.0,
                      modifiers: state.modifiers,
                      phase: TouchPhase::Started,
@@ -39981,7 +40003,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                  let new_absolute_scale = scale as f32;
                  let previous_scale = state.pinch_scale;
                  let zoom_delta = new_absolute_scale - previous_scale;
-@@ -2791,13 +3111,14 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+@@ -2791,13 +3119,14 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                      delta: zoom_delta,
                      modifiers: state.modifiers,
                      phase: TouchPhase::Moved,
@@ -39997,7 +40019,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                  cancelled: _,
              } => {
                  state.pinch_scale = 1.0;
-@@ -2806,6 +3127,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+@@ -2806,6 +3135,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                      delta: 0.0,
                      modifiers: state.modifiers,
                      phase: TouchPhase::Ended,
@@ -40005,7 +40027,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
                  });
                  drop(state);
                  window.handle_input(input);
-@@ -3203,6 +3525,39 @@ mod tests {
+@@ -3203,6 +3533,39 @@ mod tests {
  
      use super::*;
  
@@ -40047,10 +40069,10 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a6248f195a591055a31fdd67b14c470d
          assert!(wl_seat_version(4).is_err());
 diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/native_views.rs b/third_party/gpui/gpui_linux/src/linux/wayland/native_views.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..208a955afbd85069557983efa679a439f2daff44
+index 0000000000000000000000000000000000000000..9b3cd51b8629f9002b674c718fda8634714ca6ea
 --- /dev/null
 +++ b/third_party/gpui/gpui_linux/src/linux/wayland/native_views.rs
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,602 @@
 +use std::{
 +    any::Any,
 +    cell::{Cell, RefCell},
@@ -40206,6 +40228,7 @@ index 0000000000000000000000000000000000000000..208a955afbd85069557983efa679a439
 +    generation: u64,
 +    key: usize,
 +    parked_uncommitted: bool,
++    attach_reported: bool,
 +    subsurface: Option<wl_subsurface::WlSubsurface>,
 +    placement: Option<NativeViewFrame>,
 +}
@@ -40327,15 +40350,13 @@ index 0000000000000000000000000000000000000000..208a955afbd85069557983efa679a439
 +            generation,
 +            key,
 +            parked_uncommitted: true,
++            attach_reported: false,
 +            subsurface: Some(subsurface),
 +            placement: None,
 +        });
 +        OWNERS.with_borrow_mut(|owners| {
 +            owners.insert(key, (Rc::downgrade(self), id));
 +        });
-+        if let Some(host) = &self.host {
-+            host.native_view_attached(self.window_handle(), key as u64, true);
-+        }
 +        self.connection.flush().log_err();
 +        Some(Box::new(WaylandNativeViewAttachment {
 +            views: Rc::downgrade(self),
@@ -40384,8 +40405,15 @@ index 0000000000000000000000000000000000000000..208a955afbd85069557983efa679a439
 +        if let Some(subsurface) = removed.subsurface {
 +            subsurface.destroy();
 +        }
-+        if let Some(host) = &self.host {
-+            host.native_view_attached(self.window_handle(), removed.key as u64, false);
++        if removed.attach_reported
++            && let Some(host) = &self.host
++        {
++            host.native_view_attached(
++                self.window_handle(),
++                removed.key as u64,
++                removed.generation,
++                false,
++            );
 +        }
 +        self.connection.flush().log_err();
 +    }
@@ -40503,6 +40531,28 @@ index 0000000000000000000000000000000000000000..208a955afbd85069557983efa679a439
 +                .map(|attached| attached.key as u64)
 +        });
 +        host.set_native_keyboard(self.window_handle(), view);
++    }
++
++    pub(crate) fn after_commit(&self) {
++        let Some(host) = &self.host else {
++            return;
++        };
++        let unreported: Vec<(u64, u64)> = {
++            let Ok(mut views) = self.views.try_borrow_mut() else {
++                return;
++            };
++            views
++                .iter_mut()
++                .filter(|attached| !attached.attach_reported && !attached.parked_uncommitted)
++                .map(|attached| {
++                    attached.attach_reported = true;
++                    (attached.key as u64, attached.generation)
++                })
++                .collect()
++        };
++        for (view, generation) in unreported {
++            host.native_view_attached(self.window_handle(), view, generation, true);
++        }
 +    }
 +
 +    pub(crate) fn cancel_pending_activation(&self) {
@@ -40626,7 +40676,7 @@ index 0000000000000000000000000000000000000000..208a955afbd85069557983efa679a439
 +    }
 +}
 diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/window.rs b/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
-index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..19d3adef58da51570145b5a5b6a00c256f6646d6 100644
+index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..2fbb3af19dd4e13195ed733cafdba3725b20f046 100644
 --- a/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
 +++ b/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
 @@ -11,11 +11,12 @@ use calloop::ping::Ping;
@@ -40868,7 +40918,7 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..19d3adef58da51570145b5a5b6a00c25
          };
  
          if renderer.device_lost() {
-@@ -2073,16 +2200,26 @@ impl PlatformWindow for WaylandWindow {
+@@ -2073,16 +2200,29 @@ impl PlatformWindow for WaylandWindow {
              }
  
              state.redraw_requested = true;
@@ -40893,11 +40943,14 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..19d3adef58da51570145b5a5b6a00c25
 +        if placed && !drew {
 +            state.surface.commit();
 +        }
++        if drew || placed {
++            self.0.native_views.after_commit();
++        }
 +        if drew {
              state.presentation = PresentationState::Presented;
              self.0.frame_loop.set(FrameLoop::AwaitingCallback);
          } else {
-@@ -2093,6 +2230,7 @@ impl PlatformWindow for WaylandWindow {
+@@ -2093,6 +2233,7 @@ impl PlatformWindow for WaylandWindow {
          if renderer.needs_redraw() {
              state.redraw_requested = true;
          }
@@ -40905,7 +40958,7 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..19d3adef58da51570145b5a5b6a00c25
      }
  
      fn schedule_frame(&self) {
-@@ -2507,7 +2645,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
+@@ -2507,7 +2648,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
      // since KDE Plasma 6.7.
      // https://invent.kde.org/plasma/kwin/-/commit/7f9e0aa1cd2c2ab4fea1097800893b6f780089eb
      if let Some(ref background_effects_manager) = state.globals.background_effects_manager {
@@ -40917,7 +40970,7 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..19d3adef58da51570145b5a5b6a00c25
              if state.background_effects.is_none() {
                  log::debug!("Using ext-background-effect protocol");
                  let background_effects = background_effects_manager.get_background_effect(
-@@ -2531,7 +2672,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
+@@ -2531,7 +2675,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
              background_effects.destroy();
          }
      } else if let Some(ref blur_manager) = state.globals.kde_blur_manager {

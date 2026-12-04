@@ -486,11 +486,15 @@ impl HostLoop for TableLoop {
         }
     }
 
-    fn native_view_attached(&self, window: u64, view: u64, attached: bool) {
+    fn native_view_attached(&self, window: u64, view: u64, generation: u64, attached: bool) {
         if window == 0 || view == 0 || self.wayland_display.is_none() {
             return;
         }
-        let args = json!({ "view": view.to_string(), "attached": attached });
+        let args = json!({
+            "view": view.to_string(),
+            "generation": generation.to_string(),
+            "attached": attached,
+        });
         self.call_host("page.attached", &args.to_string(), window, ignore_reply);
     }
 

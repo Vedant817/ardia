@@ -20,14 +20,38 @@ void TestClaimedKeysAreTakenOnce() {
   assert(keys.Take(10, 28));
   assert(!keys.Take(10, 28));
   assert(keys.Take(10, 29));
-  for (uint32_t time = 0; time < ClaimedKeys::kKept + 8; ++time) {
-    keys.Claim(time, 1);
-  }
-  assert(keys.size() == ClaimedKeys::kKept);
-  assert(!keys.Take(0, 1));
-  assert(keys.Take(ClaimedKeys::kKept + 7, 1));
   keys.Clear();
   assert(keys.size() == 0);
+}
+
+void TestLiveClaimsAreNeverEvictedByCount() {
+  ClaimedKeys keys;
+  for (uint32_t key = 0; key < 200; ++key) {
+    keys.Claim(5000 + key, key);
+  }
+  assert(keys.size() == 200);
+  assert(keys.Take(5000, 0));
+  assert(keys.Take(5199, 199));
+}
+
+void TestStaleClaimsExpireAcrossTheClockWrap() {
+  ClaimedKeys keys;
+  keys.Claim(1000, 1);
+  keys.Claim(1000 + ClaimedKeys::kLiveForMs, 2);
+  assert(keys.size() == 2);
+  keys.Claim(1001 + ClaimedKeys::kLiveForMs, 3);
+  assert(!keys.Take(1000, 1));
+  assert(keys.Take(1000 + ClaimedKeys::kLiveForMs, 2));
+  ClaimedKeys wrapping;
+  wrapping.Claim(0xFFFFFF00u, 4);
+  wrapping.Claim(0x00000100u, 5);
+  assert(wrapping.Take(0xFFFFFF00u, 4));
+  assert(wrapping.Take(0x00000100u, 5));
+  ClaimedKeys capped;
+  for (uint32_t key = 0; key < ClaimedKeys::kMostKept + 5; ++key) {
+    capped.Claim(7, key);
+  }
+  assert(capped.size() == ClaimedKeys::kMostKept);
 }
 
 void TestPageNoticesKeepOrderAndDropRepeatedFocus() {
@@ -73,6 +97,8 @@ void TestPlacementsClampTheClipIntoTheFrame() {
 
 int main() {
   TestClaimedKeysAreTakenOnce();
+  TestLiveClaimsAreNeverEvictedByCount();
+  TestStaleClaimsExpireAcrossTheClockWrap();
   TestPageNoticesKeepOrderAndDropRepeatedFocus();
   TestPlacementsClampTheClipIntoTheFrame();
   std::puts("ok");

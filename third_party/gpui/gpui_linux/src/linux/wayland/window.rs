@@ -2219,6 +2219,9 @@ impl PlatformWindow for WaylandWindow {
         if placed && !drew {
             state.surface.commit();
         }
+        if drew || placed {
+            self.0.native_views.after_commit();
+        }
         if drew {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);

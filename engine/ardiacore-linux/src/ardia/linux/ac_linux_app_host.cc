@@ -978,6 +978,17 @@ class LinuxAppHost : public BrowserCollectionObserver,
     DeliverPageNotice();
   }
 
+  void NoteRequestedPageFocus(std::string key, uint64_t focus_generation) {
+    content::WebContents* contents = FindTab(key);
+    Browser* browser = contents ? BrowserOf(contents) : nullptr;
+    auto hosted = browser ? hosted_.find(browser) : hosted_.end();
+    if (hosted == hosted_.end() || hosted->second.shown != key ||
+        hosted->second.focus_generation != focus_generation) {
+      return;
+    }
+    NotePage(WaylandPageSurfaceOf(browser), false);
+  }
+
   void DeliverPageNotice() {
     if (!page_watch_) {
       return;
@@ -1124,6 +1135,9 @@ class LinuxAppHost : public BrowserCollectionObserver,
       }
       hosted.parent = 0;
       hosted.app_owned_placement = false;
+      ++hosted.focus_generation;
+      hosted.pending_placement.reset();
+      hosted.pending_placement_window = 0;
     }
     ForgetWaylandHost(window_handle);
     attached_windows_.Detach(window_handle);
@@ -1393,6 +1407,9 @@ class LinuxAppHost : public BrowserCollectionObserver,
     std::string shown;
     FrameRect place;
     bool app_owned_placement = false;
+    uint64_t pending_placement_window = 0;
+    std::optional<PagePlacement> pending_placement;
+    uint64_t focus_generation = 0;
   };
 
   struct Offer {
@@ -1846,6 +1863,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       }
     }
     hosted.shown.clear();
+    ++hosted.focus_generation;
     if (IsRunningOnWayland()) {
       HideWaylandPage(browser, !hosted.app_owned_placement || reparent_to_root);
       return;
@@ -2074,13 +2092,16 @@ class LinuxAppHost : public BrowserCollectionObserver,
             HidePage(browser, hosted, false);
           }
         }
-        return ErrorDict("could not place X11 page window");
+        return ErrorDict("could not place the page window");
       }
       placed_rect = *rect;
     }
     hosted.parent = parent;
     if (placed_rect) {
       hosted.place = *placed_rect;
+    }
+    if (IsRunningOnWayland()) {
+      ApplyPendingPlacement(browser, hosted, parent);
     }
     hosted.shown = key;
     performance_manager::PageLiveStateDecorator::SetIsActiveTab(contents, true);
@@ -2175,8 +2196,9 @@ class LinuxAppHost : public BrowserCollectionObserver,
       SetWaylandPageKeyboard(target, true);
       return true;
     }
-    for (const auto& [browser, hosted] : hosted_) {
+    for (auto& [browser, hosted] : hosted_) {
       if (hosted.parent == window_handle) {
+        ++hosted.focus_generation;
         SetWaylandPageKeyboard(browser, false);
       }
     }
@@ -2188,7 +2210,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
         reinterpret_cast<uintptr_t>(WaylandPageSurfaceOf(browser)));
     auto found = app_attached_pages_.find(surface);
     return surface != 0 && found != app_attached_pages_.end() &&
-           found->second == parent;
+           found->second.window == parent;
   }
 
   void NoteAppAttachedPage(const base::DictValue& args, uint64_t window_handle) {
@@ -2197,23 +2219,27 @@ class LinuxAppHost : public BrowserCollectionObserver,
     if (!view || *view == 0 || window_handle == 0) {
       return;
     }
+    const std::optional<uint64_t> generation =
+        ParseDecimalUint64(StringArg(args, "generation"));
+    const AppAttachment attachment{window_handle, generation.value_or(0)};
     if (args.FindBool("attached").value_or(false)) {
-      app_attached_pages_[*view] = window_handle;
+      app_attached_pages_[*view] = attachment;
       return;
     }
     auto found = app_attached_pages_.find(*view);
-    if (found != app_attached_pages_.end() && found->second == window_handle) {
+    if (found != app_attached_pages_.end() &&
+        found->second.window == attachment.window &&
+        found->second.generation == attachment.generation) {
       app_attached_pages_.erase(found);
     }
   }
 
-  Browser* HostedBrowserWithSurface(uint64_t surface, uint64_t parent) const {
+  Browser* HostedBrowserWithSurface(uint64_t surface) const {
     if (surface == 0) {
       return nullptr;
     }
     for (const auto& [browser, hosted] : hosted_) {
-      if (hosted.parent == parent &&
-          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+      if (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
               WaylandPageSurfaceOf(browser))) == surface) {
         return browser;
       }
@@ -2228,10 +2254,10 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
     const std::optional<uint64_t> view =
         ParseDecimalUint64(StringArg(args, "view"));
-    Browser* browser =
-        view ? HostedBrowserWithSurface(*view, window_handle) : nullptr;
-    if (!browser) {
-      return ErrorDict("no such page in this window");
+    Browser* browser = view ? HostedBrowserWithSurface(*view) : nullptr;
+    auto found = browser ? hosted_.find(browser) : hosted_.end();
+    if (found == hosted_.end() || window_handle == 0) {
+      return ErrorDict("no such page");
     }
     auto whole = [&args](const char* name) {
       const std::optional<double> value = args.FindDouble(name);
@@ -2246,14 +2272,35 @@ class LinuxAppHost : public BrowserCollectionObserver,
     if (!placement) {
       return ErrorDict("bad arguments");
     }
-    const gfx::Rect frame(placement->x, placement->y, placement->width,
-                          placement->height);
-    const gfx::Rect clip(placement->clip_x, placement->clip_y,
-                         placement->clip_width, placement->clip_height);
-    if (!PlaceWaylandPage(browser, frame, clip, DeviceScaleForBrowser(browser))) {
-      return ErrorDict("the page is not attached to this window");
+    HostedBrowser& hosted = found->second;
+    hosted.pending_placement_window = window_handle;
+    hosted.pending_placement = placement;
+    if (!WaylandPageAttachedTo(browser, window_handle)) {
+      return ErrorDict("the page is not attached to this window yet");
     }
-    return OkDict();
+    return ApplyPendingPlacement(browser, hosted, window_handle)
+               ? OkDict()
+               : ErrorDict("the page could not be placed");
+  }
+
+  bool ApplyPendingPlacement(Browser* browser,
+                             HostedBrowser& hosted,
+                             uint64_t window_handle) {
+    if (!hosted.pending_placement ||
+        hosted.pending_placement_window != window_handle) {
+      return false;
+    }
+    const PagePlacement placement = *hosted.pending_placement;
+    const gfx::Rect frame(placement.x, placement.y, placement.width,
+                          placement.height);
+    const gfx::Rect clip(placement.clip_x, placement.clip_y,
+                         placement.clip_width, placement.clip_height);
+    if (!PlaceWaylandPage(browser, frame, clip, DeviceScaleForBrowser(browser))) {
+      return false;
+    }
+    hosted.pending_placement.reset();
+    hosted.pending_placement_window = 0;
+    return true;
   }
 
   std::string KeyboardPage(uint64_t window_handle = 0) const {
@@ -2428,17 +2475,14 @@ class LinuxAppHost : public BrowserCollectionObserver,
       Browser* browser = BrowserOf(contents);
       const uint32_t page_xid = X11WindowOf(browser);
       if (IsRunningOnWayland()) {
-        SetWaylandPageKeyboard(browser, true);
-        ui_task_runner_->PostTask(
-            FROM_HERE,
-            base::BindOnce(
-                [](base::WeakPtr<LinuxAppHost> host, uintptr_t page) {
-                  if (host) {
-                    host->NotePage(reinterpret_cast<void*>(page), false);
-                  }
-                },
-                weak_factory_.GetWeakPtr(),
-                reinterpret_cast<uintptr_t>(WaylandPageSurfaceOf(browser))));
+        auto hosted = browser ? hosted_.find(browser) : hosted_.end();
+        if (hosted != hosted_.end() && !hosted->second.shown.empty()) {
+          ui_task_runner_->PostTask(
+              FROM_HERE,
+              base::BindOnce(&LinuxAppHost::NoteRequestedPageFocus,
+                             weak_factory_.GetWeakPtr(), hosted->second.shown,
+                             hosted->second.focus_generation));
+        }
       } else if (page_xid != 0 && !BackgroundInstance()) {
         FocusX11PageWindow(page_xid);
       }
@@ -3158,7 +3202,11 @@ class LinuxAppHost : public BrowserCollectionObserver,
   std::map<uint64_t, std::string> keyboard_wanted_;
   std::optional<AppReply> page_watch_;
   linux_app::PageNotices page_notices_;
-  std::map<uint64_t, uint64_t> app_attached_pages_;
+  struct AppAttachment {
+    uint64_t window = 0;
+    uint64_t generation = 0;
+  };
+  std::map<uint64_t, AppAttachment> app_attached_pages_;
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
       browser_observation_{this};
   base::WeakPtrFactory<LinuxAppHost> weak_factory_{this};

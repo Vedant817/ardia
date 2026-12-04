@@ -13,11 +13,16 @@ namespace ardiacore::linux_app {
 
 class ClaimedKeys {
  public:
-  static constexpr size_t kKept = 32;
+  static constexpr uint32_t kLiveForMs = 10000;
+  static constexpr size_t kMostKept = 1024;
 
   void Claim(uint32_t time, uint32_t key) {
     claims_.emplace_back(time, key);
-    while (claims_.size() > kKept) {
+    std::erase_if(claims_, [time](const std::pair<uint32_t, uint32_t>& claim) {
+      return static_cast<uint32_t>(time - claim.first) > kLiveForMs &&
+             static_cast<uint32_t>(claim.first - time) > kLiveForMs;
+    });
+    while (claims_.size() > kMostKept) {
       claims_.pop_front();
     }
   }

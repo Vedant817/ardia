@@ -153,6 +153,7 @@ struct AttachedView {
     generation: u64,
     key: usize,
     parked_uncommitted: bool,
+    attach_reported: bool,
     subsurface: Option<wl_subsurface::WlSubsurface>,
     placement: Option<NativeViewFrame>,
 }
@@ -274,15 +275,13 @@ impl WaylandNativeViews {
             generation,
             key,
             parked_uncommitted: true,
+            attach_reported: false,
             subsurface: Some(subsurface),
             placement: None,
         });
         OWNERS.with_borrow_mut(|owners| {
             owners.insert(key, (Rc::downgrade(self), id));
         });
-        if let Some(host) = &self.host {
-            host.native_view_attached(self.window_handle(), key as u64, true);
-        }
         self.connection.flush().log_err();
         Some(Box::new(WaylandNativeViewAttachment {
             views: Rc::downgrade(self),
@@ -331,8 +330,15 @@ impl WaylandNativeViews {
         if let Some(subsurface) = removed.subsurface {
             subsurface.destroy();
         }
-        if let Some(host) = &self.host {
-            host.native_view_attached(self.window_handle(), removed.key as u64, false);
+        if removed.attach_reported
+            && let Some(host) = &self.host
+        {
+            host.native_view_attached(
+                self.window_handle(),
+                removed.key as u64,
+                removed.generation,
+                false,
+            );
         }
         self.connection.flush().log_err();
     }
@@ -450,6 +456,28 @@ impl WaylandNativeViews {
                 .map(|attached| attached.key as u64)
         });
         host.set_native_keyboard(self.window_handle(), view);
+    }
+
+    pub(crate) fn after_commit(&self) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        let unreported: Vec<(u64, u64)> = {
+            let Ok(mut views) = self.views.try_borrow_mut() else {
+                return;
+            };
+            views
+                .iter_mut()
+                .filter(|attached| !attached.attach_reported && !attached.parked_uncommitted)
+                .map(|attached| {
+                    attached.attach_reported = true;
+                    (attached.key as u64, attached.generation)
+                })
+                .collect()
+        };
+        for (view, generation) in unreported {
+            host.native_view_attached(self.window_handle(), view, generation, true);
+        }
     }
 
     pub(crate) fn cancel_pending_activation(&self) {

@@ -2605,6 +2605,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
+                if window.native_keyboard() {
+                    return;
+                }
 
                 if let Some(commit_text) = text {
                     drop(state);
@@ -2636,6 +2639,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
+                if window.native_keyboard() {
+                    state.ime_pre_edit = None;
+                    state.composing = false;
+                    return;
+                }
 
                 if let Some(text) = state.ime_pre_edit.take() {
                     drop(state);
