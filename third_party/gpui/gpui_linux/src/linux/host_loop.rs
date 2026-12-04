@@ -45,6 +45,8 @@ pub trait HostLoop {
     fn watch_native_views(&self, _notice: Box<dyn FnMut(NativeViewNotice)>) {}
 
     fn window_closing(&self, _window: u64) {}
+
+    fn native_view_attached(&self, _window: u64, _view: u64, _attached: bool) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

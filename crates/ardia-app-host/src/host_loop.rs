@@ -486,6 +486,14 @@ impl HostLoop for TableLoop {
         }
     }
 
+    fn native_view_attached(&self, window: u64, view: u64, attached: bool) {
+        if window == 0 || view == 0 || self.wayland_display.is_none() {
+            return;
+        }
+        let args = json!({ "view": view.to_string(), "attached": attached });
+        self.call_host("page.attached", &args.to_string(), window, ignore_reply);
+    }
+
     fn window_closing(&self, window: u64) {
         let Some(detach_window) = self.detach_window else {
             return;

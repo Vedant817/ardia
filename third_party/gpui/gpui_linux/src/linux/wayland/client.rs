@@ -918,7 +918,7 @@ impl WaylandClientStatePtr {
             .upgrade()
             .and_then(|client| {
                 client
-                    .try_borrow()
+                    .try_borrow_mut()
                     .ok()
                     .map(|state| state.text_input_entered)
             })
@@ -2839,6 +2839,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
+                        if let Some(window) = state.mouse_focused_window.clone()
+                            && !window.native_keyboard()
+                        {
+                            drop(state);
+                            window.cancel_native_activation();
+                            state = client.borrow_mut();
+                        }
                         if let Some(window) = state.keyboard_focused_window.clone() {
                             if state.composing && state.text_input.is_some() {
                                 drop(state);

@@ -894,6 +894,10 @@ impl WaylandWindow {
             globals.qh.clone(),
             super::attached_host(),
         );
+        native_views.set_keyboard_released(Box::new({
+            let client = client.clone();
+            move || client.native_view_gave_back_keyboard()
+        }));
         let shell = match (
             surface_state.xdg_surface(),
             NonNull::new(surface.id().as_ptr().cast::<c_void>()),
@@ -998,6 +1002,10 @@ impl WaylandWindowStatePtr {
             callbacks.key_down_before_native_view = Some(callback);
         }
         used
+    }
+
+    pub(crate) fn cancel_native_activation(&self) {
+        self.native_views.cancel_pending_activation();
     }
 
     pub(crate) fn claim_native_key(&self, time: u32, key: u32) {

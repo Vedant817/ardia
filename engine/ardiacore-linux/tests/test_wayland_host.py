@@ -23,7 +23,7 @@ class WaylandHostTests(unittest.TestCase):
 
     def test_the_engine_answers_every_call_the_app_makes_on_wayland(self):
         host = (LINUX / 'ac_linux_app_host.cc').read_text()
-        for verb in ('keyboard.claim', 'wayland.watchPages', 'page.place', 'keyboard.native'):
+        for verb in ('keyboard.claim', 'wayland.watchPages', 'page.place', 'page.attached', 'keyboard.native'):
             self.assertIn(f'verb == "{verb}"', host, verb)
 
     def test_a_page_is_shown_inactive_only_after_it_is_attached_and_sized(self):
@@ -67,6 +67,22 @@ class WaylandHostTests(unittest.TestCase):
         header = added_lines(PATCH.read_text(), 'ui/ozone/platform/wayland/host/wayland_hosted_window.h')
         self.assertNotIn('ui/gfx/native_widget_types.h', header)
         self.assertIn('ui/gfx/native_ui_types.h', header)
+
+
+    def test_the_hosted_frame_view_answers_every_frame_question_chromium_asks(self):
+        header = (LINUX / 'ac_linux_hosted_frame_view.h').read_text()
+        for method in ('RestoredMirroredFrameBorderInsets() const override',
+                       'GetInputInsets() const override',
+                       'GetRestoredClipRegion() const override'):
+            self.assertIn(method, header, method)
+
+    def test_a_wayland_page_is_shown_only_once_the_app_attached_it(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        show = host[host.index('base::DictValue ShowTab('):]
+        show = show[:show.index('\n  }\n')]
+        self.assertIn('!AppAttachedPage(browser, parent)', show)
+        self.assertIn('waiting for the app to attach', show)
+        self.assertLess(show.index('AppAttachedPage'), show.index('PlacePage('))
 
 
 if __name__ == '__main__':

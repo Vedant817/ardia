@@ -20,6 +20,7 @@ use crate::linux::{HostLoop, NativeViewFrame, NativeViewNotice, WaylandClientSta
 const PARKED_POSITION: i32 = -1_000_000;
 
 type FocusedCallback = Box<dyn FnMut(NativeViewId)>;
+type KeyboardReleased = Box<dyn Fn()>;
 
 thread_local! {
     static OWNERS: RefCell<HashMap<usize, (Weak<WaylandNativeViews>, NativeViewId)>> =
@@ -169,6 +170,7 @@ pub(crate) struct WaylandNativeViews {
     scale: Cell<f32>,
     synchronized: Cell<bool>,
     generations: Cell<u64>,
+    keyboard_released: RefCell<Option<KeyboardReleased>>,
 }
 
 struct WaylandNativeViewAttachment {
@@ -206,6 +208,7 @@ impl WaylandNativeViews {
             scale: Cell::new(1.0),
             synchronized: Cell::new(false),
             generations: Cell::new(0),
+            keyboard_released: RefCell::new(None),
         })
     }
 
@@ -217,6 +220,10 @@ impl WaylandNativeViews {
         if scale.is_finite() && scale > 0.0 {
             self.scale.set(scale);
         }
+    }
+
+    pub(crate) fn set_keyboard_released(&self, released: KeyboardReleased) {
+        *self.keyboard_released.borrow_mut() = Some(released);
     }
 
     pub(crate) fn set_focused_callback(&self, callback: FocusedCallback) {
@@ -273,6 +280,9 @@ impl WaylandNativeViews {
         OWNERS.with_borrow_mut(|owners| {
             owners.insert(key, (Rc::downgrade(self), id));
         });
+        if let Some(host) = &self.host {
+            host.native_view_attached(self.window_handle(), key as u64, true);
+        }
         self.connection.flush().log_err();
         Some(Box::new(WaylandNativeViewAttachment {
             views: Rc::downgrade(self),
@@ -304,6 +314,11 @@ impl WaylandNativeViews {
         }
         if self.focused.get() == Some(id) {
             self.set_focused(None);
+            if let Ok(released) = self.keyboard_released.try_borrow()
+                && let Some(released) = released.as_ref()
+            {
+                released();
+            }
         }
         OWNERS.with_borrow_mut(|owners| {
             if owners
@@ -315,6 +330,9 @@ impl WaylandNativeViews {
         });
         if let Some(subsurface) = removed.subsurface {
             subsurface.destroy();
+        }
+        if let Some(host) = &self.host {
+            host.native_view_attached(self.window_handle(), removed.key as u64, false);
         }
         self.connection.flush().log_err();
     }
@@ -432,6 +450,15 @@ impl WaylandNativeViews {
                 .map(|attached| attached.key as u64)
         });
         host.set_native_keyboard(self.window_handle(), view);
+    }
+
+    pub(crate) fn cancel_pending_activation(&self) {
+        if self.views.borrow().is_empty() {
+            return;
+        }
+        if let Some(host) = &self.host {
+            host.set_native_keyboard(self.window_handle(), None);
+        }
     }
 
     pub(crate) fn notify_focused(&self, id: NativeViewId) {

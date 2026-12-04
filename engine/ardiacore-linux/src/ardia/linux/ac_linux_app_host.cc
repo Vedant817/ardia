@@ -189,7 +189,6 @@ using linux_app::ValidPagePlacement;
 using linux_app::WaylandHostFromSurface;
 using linux_app::WaylandPageAttachedTo;
 using linux_app::WaylandPageHasKeyboardFocus;
-using linux_app::WaylandPageRect;
 using linux_app::WaylandPageSurfaceOf;
 using linux_app::WindowGeometry;
 using linux_app::X11WindowExists;
@@ -911,6 +910,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     InstallWaylandHooks(WaylandHooks());
     page_watch_.reset();
     page_notices_.Clear();
+    app_attached_pages_.clear();
     ac_engine_set_event_sink(nullptr, nullptr);
     event_sink_ = nullptr;
     event_sink_context_ = nullptr;
@@ -968,6 +968,10 @@ class LinuxAppHost : public BrowserCollectionObserver,
   void NotePage(void* page_surface, bool gone) {
     if (!TheLifecycle().OnUiThread() || library_stopped_) {
       return;
+    }
+    if (gone) {
+      app_attached_pages_.erase(
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(page_surface)));
     }
     page_notices_.Push(
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(page_surface)), gone);
@@ -2034,6 +2038,9 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
     const bool has_frame = args.FindDouble("width").has_value() &&
                            args.FindDouble("height").has_value();
+    if (IsRunningOnWayland() && !AppAttachedPage(browser, parent)) {
+      return ErrorDict("the page is waiting for the app to attach it");
+    }
     if (!has_frame && IsRunningOnWayland() &&
         !WaylandPageAttachedTo(browser, parent)) {
       const bool reattached =
@@ -2176,6 +2183,30 @@ class LinuxAppHost : public BrowserCollectionObserver,
     return true;
   }
 
+  bool AppAttachedPage(Browser* browser, uint64_t parent) const {
+    const uint64_t surface = static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(WaylandPageSurfaceOf(browser)));
+    auto found = app_attached_pages_.find(surface);
+    return surface != 0 && found != app_attached_pages_.end() &&
+           found->second == parent;
+  }
+
+  void NoteAppAttachedPage(const base::DictValue& args, uint64_t window_handle) {
+    const std::optional<uint64_t> view =
+        ParseDecimalUint64(StringArg(args, "view"));
+    if (!view || *view == 0 || window_handle == 0) {
+      return;
+    }
+    if (args.FindBool("attached").value_or(false)) {
+      app_attached_pages_[*view] = window_handle;
+      return;
+    }
+    auto found = app_attached_pages_.find(*view);
+    if (found != app_attached_pages_.end() && found->second == window_handle) {
+      app_attached_pages_.erase(found);
+    }
+  }
+
   Browser* HostedBrowserWithSurface(uint64_t surface, uint64_t parent) const {
     if (surface == 0) {
       return nullptr;
@@ -2215,10 +2246,10 @@ class LinuxAppHost : public BrowserCollectionObserver,
     if (!placement) {
       return ErrorDict("bad arguments");
     }
-    const WaylandPageRect frame{placement->x, placement->y, placement->width,
-                                placement->height};
-    const WaylandPageRect clip{placement->clip_x, placement->clip_y,
-                               placement->clip_width, placement->clip_height};
+    const gfx::Rect frame(placement->x, placement->y, placement->width,
+                          placement->height);
+    const gfx::Rect clip(placement->clip_x, placement->clip_y,
+                         placement->clip_width, placement->clip_height);
     if (!PlaceWaylandPage(browser, frame, clip, DeviceScaleForBrowser(browser))) {
       return ErrorDict("the page is not attached to this window");
     }
@@ -2876,6 +2907,11 @@ class LinuxAppHost : public BrowserCollectionObserver,
       WatchPages(std::move(reply));
       return;
     }
+    if (verb == "page.attached") {
+      NoteAppAttachedPage(args, window_handle);
+      reply.SendDict(OkDict());
+      return;
+    }
     if (verb == "page.place") {
       reply.SendDict(PlaceNativePage(args, window_handle));
       return;
@@ -3122,6 +3158,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
   std::map<uint64_t, std::string> keyboard_wanted_;
   std::optional<AppReply> page_watch_;
   linux_app::PageNotices page_notices_;
+  std::map<uint64_t, uint64_t> app_attached_pages_;
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
       browser_observation_{this};
   base::WeakPtrFactory<LinuxAppHost> weak_factory_{this};
