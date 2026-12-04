@@ -273,12 +273,14 @@ diff --git a/ui/ozone/platform/wayland/host/wayland_hosted_window.cc b/ui/ozone/
 new file mode 100644
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.cc
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,474 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "ui/ozone/platform/wayland/host/wayland_hosted_window.h"
++
++#include <wayland-client-core.h>
 +
 +#include <optional>
 +#include <vector>
@@ -654,7 +656,11 @@ new file mode 100644
 +}
 +
 +void* ArdiaWaylandDisplay() {
-+  return g_connection ? g_connection->display() : nullptr;
++  if (!g_connection || !g_connection->compositor()) {
++    return nullptr;
++  }
++  return wl_proxy_get_display(
++      reinterpret_cast<wl_proxy*>(g_connection->compositor()));
 +}
 +
 +void* ArdiaWaylandHostedHostSurface(gfx::AcceleratedWidget widget) {
