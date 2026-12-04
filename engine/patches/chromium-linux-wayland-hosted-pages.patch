@@ -1,6 +1,6 @@
 On a Wayland session the GPUI app library and Chromium's Ozone Wayland share one wl_display, and each hosted page
 browser's surface becomes a wl_subsurface the app creates under its own toplevel. libwayland-client is built as
-lib/ardia/libwayland-client.so.0 with its symbols exported (ardia_shared_libwayland_client), so Chromium, the app,
+lib/ardia/libwayland-client.so.0 from one exported copy of its sources (ardia_shared_libwayland_client), so Chromium, the app,
 GTK and Mesa's Vulkan and EGL drivers all use that one copy, and chrome finds it through an $ORIGIN runpath.
 Chromium marks every wl_surface and wl_output it creates (wl_proxy_set_tag) and ignores input, focus and output
 events that name a surface or output it didn't create, instead of reading their user data as its own.
@@ -10,9 +10,11 @@ after each UI-thread roundtrip, g_ardia_wayland_after_dispatch tells the app so 
 window whose app id is ardia-hosted-page becomes a WaylandHostedWindow: a surface with no shell role, configured
 once it is shown. Its popups open under the host's xdg_surface, offset to where the page sits in the host, and fail
 cleanly when the page has no host; its dialogs take the host's xdg_toplevel as their parent. While the host's
-surface has keyboard or text-input focus, keys and IME go to the hosted page the host chose; each key is held until
-the app has seen the same event, and a key the app claims (g_ardia_wayland_hosted_key_claimed) never reaches the
-page, nor does its release. A clip from the host crops the page's surface with its viewport and shifts input back
+surface has keyboard or text-input focus, keys and IME go to the hosted page the host chose; each key, and every
+modifier and focus change after it, is held in order until the app has seen the same events, a key the app claims
+(g_ardia_wayland_hosted_key_claimed) never reaches the page, nor does its release on any route, and a page activated
+by a press takes the keyboard only after the app has been told and has let go of its text input. Hiding a page the
+app keeps attached dismisses its popups. A clip from the host crops the page's surface with its viewport and shifts input back
 into page coordinates. The engine drives this through ui::ArdiaWaylandHosted* and hears back through
 g_ardia_wayland_hosted_page_focused and g_ardia_wayland_hosted_page_gone.
 --- a/third_party/wayland/BUILD.gn
@@ -28,7 +30,7 @@ g_ardia_wayland_hosted_page_focused and g_ardia_wayland_hosted_page_gone.
  if (!use_system_libwayland) {
    wayland_protocol("wayland_protocol_c") {
      sources = [ "src/protocol/wayland.xml" ]
-@@ -196,27 +200,94 @@
+@@ -196,27 +200,115 @@
      public_configs = [ ":wayland_config" ]
    }
  
@@ -74,11 +76,31 @@ g_ardia_wayland_hosted_page_focused and g_ardia_wayland_hosted_page_gone.
 +    }
  
 -    public_deps = [ ":wayland_version_header" ]
++    action("wayland_client_protocol_shared_header") {
++      script = "//build/gn_run_binary.py"
++      inputs = [
++        "src/protocol/wayland.xml",
++        wayland_scanner_path,
++      ]
++      outputs = [ "$target_gen_dir/shared/wayland-client-protocol.h" ]
++      args = [
++        rebase_path(wayland_scanner_path, root_build_dir),
++        "client-header",
++        rebase_path("src/protocol/wayland.xml", root_build_dir),
++        rebase_path(outputs[0], root_build_dir),
++      ]
++      deps = [ wayland_scanner_label ]
++    }
+ 
+-    public_configs = [ ":wayland_config" ]
++    config("wayland_shared_generated_headers") {
++      include_dirs = [ "$target_gen_dir/shared" ]
++    }
++
 +    shared_library("wayland_client_shared") {
 +      output_name = "wayland-client"
 +      output_extension = "so.0"
- 
--    public_configs = [ ":wayland_config" ]
++
 +      sources = [
 +        "src/src/connection.c",
 +        "src/src/wayland-client.c",
@@ -91,12 +113,13 @@ g_ardia_wayland_hosted_page_focused and g_ardia_wayland_hosted_page_gone.
 +      sources += get_target_outputs(":wayland_protocol_public_code")
 +
 +      deps = [
-+        ":wayland_client_protocol",
++        ":wayland_client_protocol_shared_header",
 +        ":wayland_protocol_public_code",
 +      ]
 +
 +      configs -= [ "//build/config/compiler:chromium_code" ]
 +      configs += [
++        ":wayland_shared_generated_headers",
 +        ":wayland_build_workaround_export_symbols",
 +        ":wayland_build_workaround_private_config",
 +        "//build/config/compiler:no_chromium_code",
@@ -250,7 +273,7 @@ diff --git a/ui/ozone/platform/wayland/host/wayland_hosted_window.cc b/ui/ozone/
 new file mode 100644
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.cc
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,468 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -265,6 +288,7 @@ new file mode 100644
 +#include "ui/gfx/geometry/rect.h"
 +#include "ui/gfx/geometry/rect_conversions.h"
 +#include "ui/gfx/geometry/size_conversions.h"
++#include "ui/gfx/geometry/vector2d_f.h"
 +#include "ui/ozone/platform/wayland/host/wayland_connection.h"
 +#include "ui/ozone/platform/wayland/host/wayland_surface.h"
 +#include "ui/ozone/platform/wayland/host/wayland_window_manager.h"
@@ -273,12 +297,14 @@ new file mode 100644
 +void (*g_ardia_wayland_hosted_page_gone)(void* page_surface) = nullptr;
 +bool (*g_ardia_wayland_hosted_key_claimed)(uint32_t time, uint32_t key) =
 +    nullptr;
++extern void (*g_ardia_wayland_after_app_dispatch)();
 +
 +namespace ui {
 +
 +namespace {
 +
 +WaylandConnection* g_connection = nullptr;
++void (*g_held_event_replay)() = nullptr;
 +wl_surface* g_keyboard_host = nullptr;
 +wl_surface* g_text_input_host = nullptr;
 +
@@ -454,9 +480,54 @@ new file mode 100644
 +  if (!host_surface_ || wants_keyboard_) {
 +    return;
 +  }
-+  SetHostedKeyboardFocus(true);
++  if (g_ardia_wayland_after_app_dispatch) {
++    pending_activation_ = true;
++    return;
++  }
++  CompleteActivation();
++}
++
++void WaylandHostedWindow::CompleteActivation() {
++  pending_activation_ = false;
++  if (!host_surface_ || wants_keyboard_) {
++    return;
++  }
++  auto weak_this = weak_ptr_factory_.GetWeakPtr();
 +  if (g_ardia_wayland_hosted_page_focused && root_surface()) {
 +    g_ardia_wayland_hosted_page_focused(root_surface()->surface());
++  }
++  if (weak_this && !wants_keyboard_ && host_surface_) {
++    SetHostedKeyboardFocus(true);
++  }
++}
++
++void WaylandHostedWindow::DismissPopups() {
++  HideChildPopups();
++}
++
++void WaylandHostedWindow::SetHeldEventReplay(void (*replay)()) {
++  g_held_event_replay = replay;
++}
++
++void WaylandHostedWindow::RunAfterAppDispatch() {
++  if (g_held_event_replay) {
++    g_held_event_replay();
++  }
++  if (!g_connection) {
++    return;
++  }
++  std::vector<base::WeakPtr<WaylandHostedWindow>> pending;
++  for (WaylandWindow* window :
++       g_connection->window_manager()->GetAllWindows()) {
++    WaylandHostedWindow* hosted = window->AsWaylandHostedWindow();
++    if (hosted && hosted->pending_activation_) {
++      pending.push_back(hosted->weak_ptr_factory_.GetWeakPtr());
++    }
++  }
++  for (const auto& hosted : pending) {
++    if (hosted && hosted->pending_activation_) {
++      hosted->CompleteActivation();
++    }
 +  }
 +}
 +
@@ -578,6 +649,8 @@ new file mode 100644
 +
 +void SetArdiaWaylandConnection(WaylandConnection* connection) {
 +  g_connection = connection;
++  g_ardia_wayland_after_app_dispatch =
++      connection ? &WaylandHostedWindow::RunAfterAppDispatch : nullptr;
 +}
 +
 +void* ArdiaWaylandDisplay() {
@@ -629,6 +702,12 @@ new file mode 100644
 +  return true;
 +}
 +
++void ArdiaWaylandHostedDismissPopups(gfx::AcceleratedWidget widget) {
++  if (WaylandHostedWindow* hosted = WaylandHostedWindow::FromWidget(widget)) {
++    hosted->DismissPopups();
++  }
++}
++
 +void ArdiaWaylandHostedDetach(gfx::AcceleratedWidget widget) {
 +  if (WaylandHostedWindow* hosted = WaylandHostedWindow::FromWidget(widget)) {
 +    hosted->DetachFromHost();
@@ -667,7 +746,7 @@ diff --git a/ui/ozone/platform/wayland/host/wayland_hosted_window.h b/ui/ozone/p
 new file mode 100644
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.h
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,127 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -684,7 +763,7 @@ new file mode 100644
 +#include "ui/gfx/geometry/size.h"
 +#include "ui/gfx/geometry/size_f.h"
 +#include "ui/gfx/geometry/vector2d.h"
-+#include "ui/gfx/native_widget_types.h"
++#include "ui/gfx/native_ui_types.h"
 +#include "ui/ozone/platform/wayland/host/wayland_window.h"
 +#include "ui/platform_window/platform_window_init_properties.h"
 +
@@ -721,6 +800,9 @@ new file mode 100644
 +  bool wants_keyboard() const { return wants_keyboard_; }
 +  void UpdateHostedActivation();
 +  void SetClip(const gfx::Rect& clip_dip);
++  void DismissPopups();
++  static void SetHeldEventReplay(void (*replay)());
++  static void RunAfterAppDispatch();
 +  void ClipRootSurface(const gfx::Size& buffer_size_px,
 +                       gfx::RectF& crop,
 +                       gfx::SizeF& viewport_px) const;
@@ -746,6 +828,7 @@ new file mode 100644
 + private:
 +  bool OnInitialize(PlatformWindowInitProperties properties,
 +                    PlatformWindowDelegate::State* state) override;
++  void CompleteActivation();
 +  bool IsSurfaceConfigured() override;
 +  void UpdateWindowMask() override;
 +
@@ -757,6 +840,7 @@ new file mode 100644
 +  bool visible_ = false;
 +  bool wants_keyboard_ = false;
 +  bool active_ = false;
++  bool pending_activation_ = false;
 +
 +  base::WeakPtrFactory<WaylandHostedWindow> weak_ptr_factory_{this};
 +};
@@ -778,6 +862,7 @@ new file mode 100644
 +                              int offset_x_dip,
 +                              int offset_y_dip);
 +void ArdiaWaylandHostedDetach(gfx::AcceleratedWidget widget);
++void ArdiaWaylandHostedDismissPopups(gfx::AcceleratedWidget widget);
 +void ArdiaWaylandHostedSetKeyboard(gfx::AcceleratedWidget widget, bool wanted);
 +void ArdiaWaylandHostGone(void* host_surface);
 +bool ArdiaWaylandHostedHasKeyboard(gfx::AcceleratedWidget widget);
@@ -791,7 +876,7 @@ new file mode 100644
 +#endif
 --- a/ui/ozone/platform/wayland/host/wayland_keyboard.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_keyboard.cc
-@@ -8,13 +8,16 @@
+@@ -8,13 +8,17 @@
  #include <keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h>
  #include <sys/mman.h>
  
@@ -804,11 +889,12 @@ new file mode 100644
  #include "base/files/scoped_file.h"
  #include "base/logging.h"
  #include "base/memory/raw_ptr.h"
++#include "base/auto_reset.h"
 +#include "base/no_destructor.h"
  #include "base/memory/ref_counted_memory.h"
  #include "base/notimplemented.h"
  #include "base/unguessable_token.h"
-@@ -31,19 +34,71 @@
+@@ -31,9 +35,11 @@
  #include "ui/events/types/event_type.h"
  #include "ui/ozone/platform/wayland/common/wayland_util.h"
  #include "ui/ozone/platform/wayland/host/wayland_connection.h"
@@ -820,26 +906,42 @@ new file mode 100644
  #include "ui/ozone/public/platform_keyboard_hook.h"
  
  #if BUILDFLAG(USE_XKBCOMMON)
- #include "ui/events/ozone/layout/xkb/xkb_keyboard_layout_engine.h"
- #endif
- 
-+extern void (*g_ardia_wayland_after_app_dispatch)();
-+
+@@ -43,7 +49,85 @@
  namespace ui {
  
  namespace {
- 
-+struct ArdiaHeldKey {
++
++enum class ArdiaHeldKind { kKey, kModifiers, kEnter, kLeave };
++
++struct ArdiaHeldEvent {
++  ArdiaHeldKind kind;
 +  raw_ptr<WaylandKeyboard> keyboard;
-+  uint32_t serial;
-+  uint32_t time;
-+  uint32_t key;
-+  uint32_t state;
++  base::WeakPtr<WaylandWindow> target;
++  bool had_target = false;
++  raw_ptr<wl_surface> surface = nullptr;
++  uint32_t serial = 0;
++  uint32_t time = 0;
++  uint32_t key = 0;
++  uint32_t state = 0;
++  uint32_t depressed = 0;
++  uint32_t latched = 0;
++  uint32_t locked = 0;
++  uint32_t group = 0;
 +};
 +
-+std::vector<ArdiaHeldKey>& ArdiaHeldKeys() {
-+  static base::NoDestructor<std::vector<ArdiaHeldKey>> keys;
-+  return *keys;
++bool g_ardia_replaying_held_events = false;
++
++std::vector<ArdiaHeldEvent>& ArdiaHeldEvents() {
++  static base::NoDestructor<std::vector<ArdiaHeldEvent>> events;
++  return *events;
++}
++
++bool ArdiaHolds(WaylandKeyboard* keyboard) {
++  return !g_ardia_replaying_held_events &&
++         std::ranges::any_of(ArdiaHeldEvents(),
++                             [keyboard](const ArdiaHeldEvent& held) {
++                               return held.keyboard == keyboard;
++                             });
 +}
 +
 +std::vector<std::pair<raw_ptr<WaylandKeyboard>, uint32_t>>&
@@ -868,19 +970,29 @@ new file mode 100644
 +  return true;
 +}
 +
-+void ArdiaForgetKeyboard(WaylandKeyboard* keyboard) {
-+  std::erase_if(ArdiaHeldKeys(), [keyboard](const ArdiaHeldKey& held) {
-+    return held.keyboard == keyboard;
++void ArdiaRetireDroppedPress(WaylandKeyboard* keyboard, uint32_t key) {
++  std::erase_if(ArdiaDroppedPresses(), [keyboard, key](const auto& press) {
++    return press.first == keyboard && press.second == key;
 +  });
++}
++
++void ArdiaForgetDroppedPresses(WaylandKeyboard* keyboard) {
 +  std::erase_if(ArdiaDroppedPresses(), [keyboard](const auto& press) {
 +    return press.first == keyboard;
 +  });
++}
+ 
++void ArdiaForgetKeyboard(WaylandKeyboard* keyboard) {
++  std::erase_if(ArdiaHeldEvents(), [keyboard](const ArdiaHeldEvent& held) {
++    return held.keyboard == keyboard;
++  });
++  ArdiaForgetDroppedPresses(keyboard);
 +}
 +
  bool IsModifierKey(int key) {
    auto dom_code = KeycodeConverter::EvdevCodeToDomCode(key);
    switch (dom_code) {
-@@ -171,6 +226,7 @@
+@@ -171,6 +255,7 @@
  }
  
  WaylandKeyboard::~WaylandKeyboard() {
@@ -888,11 +1000,18 @@ new file mode 100644
    // Reset keyboard modifiers on destruction.
    delegate_->OnKeyboardModifiersChanged(0);
  }
-@@ -274,9 +330,12 @@
+@@ -274,9 +359,19 @@
                                wl_surface* surface,
                                wl_array* keys) {
    // wl_surface might have been destroyed by this time.
 +  auto* self = static_cast<WaylandKeyboard*>(data);
++  if (ArdiaHolds(self)) {
++    ArdiaHeldEvents().push_back(ArdiaHeldEvent{.kind = ArdiaHeldKind::kEnter,
++                                               .keyboard = self,
++                                               .surface = surface,
++                                               .serial = serial});
++    return;
++  }
    if (auto* window = wl::RootWindowFromWlSurface(surface)) {
 -    auto* self = static_cast<WaylandKeyboard*>(data);
      self->delegate_->OnKeyboardFocusChanged(window, /*focused=*/true);
@@ -902,11 +1021,19 @@ new file mode 100644
    }
  }
  
-@@ -287,8 +346,12 @@
+@@ -287,8 +382,20 @@
                                wl_surface* surface) {
    // wl_surface might have been destroyed by this time.
    auto* self = static_cast<WaylandKeyboard*>(data);
 -  if (auto* window = wl::RootWindowFromWlSurface(surface))
++  if (ArdiaHolds(self)) {
++    ArdiaHeldEvents().push_back(ArdiaHeldEvent{.kind = ArdiaHeldKind::kLeave,
++                                               .keyboard = self,
++                                               .surface = surface,
++                                               .serial = serial});
++    return;
++  }
++  ArdiaForgetDroppedPresses(self);
 +  if (auto* window = wl::RootWindowFromWlSurface(surface)) {
      self->delegate_->OnKeyboardFocusChanged(window, /*focused=*/false);
 +  } else if (surface) {
@@ -916,41 +1043,96 @@ new file mode 100644
  
    // Upon window focus lose, reset modifier state.
    self->delegate_->OnKeyboardModifiersChanged(0);
-@@ -305,6 +368,34 @@
+@@ -305,6 +412,71 @@
                              uint32_t state) {
    auto* self = static_cast<WaylandKeyboard*>(data);
    DCHECK(self);
-+  static void (*const release_held_keys)() = +[]() {
-+    std::vector<ArdiaHeldKey> held = std::move(ArdiaHeldKeys());
-+    ArdiaHeldKeys().clear();
-+    for (const ArdiaHeldKey& key : held) {
-+      WaylandKeyboard* keyboard = key.keyboard;
-+      const bool released = key.state == WL_KEYBOARD_KEY_STATE_RELEASED;
-+      if (key.state == WL_KEYBOARD_KEY_STATE_PRESSED &&
-+          g_ardia_wayland_hosted_key_claimed &&
-+          g_ardia_wayland_hosted_key_claimed(key.time, key.key)) {
-+        ArdiaDroppedPresses().emplace_back(keyboard, key.key);
-+        continue;
++  static void (*const replay_held_events)() = +[]() {
++    std::vector<ArdiaHeldEvent> held = std::move(ArdiaHeldEvents());
++    ArdiaHeldEvents().clear();
++    base::AutoReset<bool> replaying(&g_ardia_replaying_held_events, true);
++    for (const ArdiaHeldEvent& event : held) {
++      WaylandKeyboard* keyboard = event.keyboard;
++      switch (event.kind) {
++        case ArdiaHeldKind::kModifiers:
++          OnModifiers(keyboard, nullptr, event.serial, event.depressed,
++                      event.latched, event.locked, event.group);
++          break;
++        case ArdiaHeldKind::kEnter:
++          OnEnter(keyboard, nullptr, event.serial, event.surface, nullptr);
++          break;
++        case ArdiaHeldKind::kLeave:
++          OnLeave(keyboard, nullptr, event.serial, event.surface);
++          break;
++        case ArdiaHeldKind::kKey: {
++          const bool pressed = event.state == WL_KEYBOARD_KEY_STATE_PRESSED;
++          if (pressed && g_ardia_wayland_hosted_key_claimed &&
++              g_ardia_wayland_hosted_key_claimed(event.time, event.key)) {
++            ArdiaDroppedPresses().emplace_back(keyboard, event.key);
++            break;
++          }
++          if (!pressed &&
++              ArdiaPressWasDropped(
++                  keyboard, event.key,
++                  event.state == WL_KEYBOARD_KEY_STATE_RELEASED)) {
++            break;
++          }
++          WaylandWindow* focused = keyboard->connection_->window_manager()
++                                       ->GetCurrentKeyboardFocusedWindow();
++          if (event.had_target ? event.target.get() != focused || !focused
++                               : focused != nullptr) {
++            break;
++          }
++          keyboard->ProcessKey(event.serial, event.time, event.key,
++                               event.state, KeyEventKind::kKey);
++          break;
++        }
 +      }
-+      if (key.state != WL_KEYBOARD_KEY_STATE_PRESSED &&
-+          ArdiaPressWasDropped(keyboard, key.key, released)) {
-+        continue;
-+      }
-+      keyboard->ProcessKey(key.serial, key.time, key.key, key.state,
-+                           KeyEventKind::kKey);
 +    }
 +  };
++  if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
++    ArdiaRetireDroppedPress(self, key);
++  } else if (ArdiaPressWasDropped(self, key,
++                                  state == WL_KEYBOARD_KEY_STATE_RELEASED)) {
++    return;
++  }
 +  WaylandWindow* focused =
 +      self->connection_->window_manager()->GetCurrentKeyboardFocusedWindow();
-+  if (g_ardia_wayland_hosted_key_claimed && focused &&
-+      focused->AsWaylandHostedWindow()) {
-+    ArdiaHeldKeys().push_back(ArdiaHeldKey{self, serial, time, key, state});
-+    g_ardia_wayland_after_app_dispatch = release_held_keys;
++  if (g_ardia_wayland_hosted_key_claimed &&
++      ((focused && focused->AsWaylandHostedWindow()) || ArdiaHolds(self))) {
++    ArdiaHeldEvents().push_back(ArdiaHeldEvent{
++        .kind = ArdiaHeldKind::kKey,
++        .keyboard = self,
++        .target = focused ? focused->AsWeakPtr() : base::WeakPtr<WaylandWindow>(),
++        .had_target = focused != nullptr,
++        .serial = serial,
++        .time = time,
++        .key = key,
++        .state = state});
++    WaylandHostedWindow::SetHeldEventReplay(replay_held_events);
 +    return;
 +  }
    self->ProcessKey(serial, time, key, state, KeyEventKind::kKey);
  }
  
+@@ -319,6 +491,17 @@
+ #if BUILDFLAG(USE_XKBCOMMON)
+   auto* self = static_cast<WaylandKeyboard*>(data);
+   DCHECK(self);
++  if (ArdiaHolds(self)) {
++    ArdiaHeldEvents().push_back(
++        ArdiaHeldEvent{.kind = ArdiaHeldKind::kModifiers,
++                       .keyboard = self,
++                       .serial = serial,
++                       .depressed = depressed,
++                       .latched = latched,
++                       .locked = locked,
++                       .group = group});
++    return;
++  }
+ 
+   int modifiers =
+       self->layout_engine_->UpdateModifiers(depressed, latched, locked, group);
 --- a/ui/ozone/platform/wayland/host/wayland_output.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_output.cc
 @@ -10,6 +10,7 @@

@@ -14,7 +14,8 @@ use ardia_engine::engine_api::{
     DetachWindowFn, HostCallFn, PostTaskFn, SetDisplayDispatchFn, UnwatchFdFn, WatchFdFn,
 };
 use gpui_platform::{
-    ATTACHED_NEEDS_X11, FdInterest, HostLoop, HostWatch, NativeViewFrame, NativeViewNotice,
+    ATTACHED_NEEDS_X11, FdInterest, HostLoop, HostWatch, HostWaylandDisplay, NativeViewFrame,
+    NativeViewNotice,
 };
 use serde_json::{Value, json};
 
@@ -116,14 +117,14 @@ unsafe extern "C" fn native_notice(_context: *mut c_void, json: *const c_char) {
 pub(crate) fn place_args(view: u64, placement: &NativeViewFrame) -> String {
     json!({
         "view": view.to_string(),
-        "x": placement.frame.x,
-        "y": placement.frame.y,
-        "width": placement.frame.width,
-        "height": placement.frame.height,
-        "clipX": placement.visible.x - placement.frame.x,
-        "clipY": placement.visible.y - placement.frame.y,
-        "clipWidth": placement.visible.width,
-        "clipHeight": placement.visible.height,
+        "x": placement.frame.origin.x,
+        "y": placement.frame.origin.y,
+        "width": placement.frame.size.width,
+        "height": placement.frame.size.height,
+        "clipX": placement.visible.origin.x - placement.frame.origin.x,
+        "clipY": placement.visible.origin.y - placement.frame.origin.y,
+        "clipWidth": placement.visible.size.width,
+        "clipHeight": placement.visible.size.height,
         "scale": placement.scale,
     })
     .to_string()
@@ -206,7 +207,7 @@ fn interest_bits(interest: FdInterest) -> u32 {
     bits
 }
 
-fn check_display(table: &ArdiaEngineApi) -> anyhow::Result<Option<NonNull<c_void>>> {
+fn check_display(table: &ArdiaEngineApi) -> anyhow::Result<Option<HostWaylandDisplay>> {
     let Some(display) = table.display else {
         return Ok(None);
     };
@@ -225,7 +226,7 @@ fn check_display(table: &ArdiaEngineApi) -> anyhow::Result<Option<NonNull<c_void
             native.is_some() && table.set_display_dispatch.is_some(),
             "the engine runs on Wayland without sharing its display, and {ATTACHED_NEEDS_X11}"
         );
-        return Ok(native);
+        return Ok(native.map(|display| unsafe { HostWaylandDisplay::new(display) }));
     }
     if kind != ARDIA_ENGINE_SURFACE_X11 || size < offset_of!(ArdiaEngineDisplay, native_display) {
         return Ok(None);
@@ -247,7 +248,7 @@ pub struct TableLoop {
     post_task: PostTaskFn,
     watch_fd: WatchFdFn,
     unwatch_fd: UnwatchFdFn,
-    wayland_display: Option<NonNull<c_void>>,
+    wayland_display: Option<HostWaylandDisplay>,
     set_display_dispatch: Option<SetDisplayDispatchFn>,
     host_call: Option<HostCallFn>,
     detach_window: Option<DetachWindowFn>,
@@ -412,7 +413,7 @@ impl HostLoop for TableLoop {
         ardia_app::hosted_desktop::request_quit();
     }
 
-    fn wayland_display(&self) -> Option<NonNull<c_void>> {
+    fn wayland_display(&self) -> Option<HostWaylandDisplay> {
         self.wayland_display
     }
 
@@ -499,7 +500,6 @@ impl HostLoop for TableLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_platform::LogicalRect;
 
     #[test]
     fn engine_notices_name_a_page_and_what_happened_to_it() {
@@ -532,17 +532,13 @@ mod tests {
     #[test]
     fn a_page_is_placed_with_its_frame_and_a_clip_relative_to_that_frame() {
         let placement = NativeViewFrame {
-            frame: LogicalRect {
-                x: 10,
-                y: 20,
-                width: 800,
-                height: 600,
+            frame: gpui::Bounds {
+                origin: gpui::point(10, 20),
+                size: gpui::size(800, 600),
             },
-            visible: LogicalRect {
-                x: 110,
-                y: 20,
-                width: 300,
-                height: 600,
+            visible: gpui::Bounds {
+                origin: gpui::point(110, 20),
+                size: gpui::size(300, 600),
             },
             scale: 1.5,
         };

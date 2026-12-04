@@ -308,11 +308,25 @@ jobs:
           if grep -aqs 'ArdiaAppStart' "$dir/chrome"; then
             has_loader=true
           fi
+          has_wayland_lib=false
+          if [ -f "$dir/libwayland-client.so.0" ]; then
+            has_wayland_lib=true
+          fi
+          has_wayland_switch=false
+          if grep -aqs 'ardia-shared-wayland-display' "$dir/chrome"; then
+            has_wayland_switch=true
+          fi
           has_wayland=false
-          if [ -f "$dir/libwayland-client.so.0" ] && grep -aqs 'ardia-shared-wayland-display' "$dir/chrome"; then
+          if [ "$has_wayland_lib" = true ] && [ "$has_wayland_switch" = true ]; then
             has_wayland=true
           fi
-          { echo "dir=$dir"; echo "has_loader=$has_loader"; echo "has_wayland=$has_wayland"; } >> "$GITHUB_OUTPUT"
+          {
+            echo "dir=$dir"
+            echo "has_loader=$has_loader"
+            echo "has_wayland_lib=$has_wayland_lib"
+            echo "has_wayland_switch=$has_wayland_switch"
+            echo "has_wayland=$has_wayland"
+          } >> "$GITHUB_OUTPUT"
           echo "Linux engine: $dir (libardia_app.so loader: $has_loader, native Wayland: $has_wayland)"
       - name: Package and verify Linux GPUI release
         id: release-build
@@ -384,11 +398,20 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ steps.engine.outputs.has_wayland }}" != true ]; then
+            missing=()
+            if [ "${{ steps.engine.outputs.has_wayland_lib }}" != true ]; then
+              missing+=("the shared libwayland-client.so.0")
+            fi
+            if [ "${{ steps.engine.outputs.has_wayland_switch }}" != true ]; then
+              missing+=("the ardia-shared-wayland-display switch in chrome")
+            fi
+            missing_text=$(printf '%s and ' "${missing[@]}")
+            missing_text=${missing_text% and }
             if [ "$RELEASE_MODE" = true ]; then
-              echo "::error::the Linux engine at ${{ steps.engine.outputs.dir }} has no shared libwayland-client.so.0, so a release can't run pages natively on Wayland (#6716)"
+              echo "::error::the Linux engine at ${{ steps.engine.outputs.dir }} lacks $missing_text, so a release can't run pages natively on Wayland (#6716)"
               exit 1
             fi
-            echo "::notice::the nearest published Linux engine has no shared libwayland-client.so.0 (#6716); skipping the native Wayland smoke until the #6716 engine is published"
+            echo "::notice::the nearest published Linux engine lacks $missing_text (#6716); skipping the native Wayland smoke until the #6716 engine is published"
             exit 0
           fi
           scripts/linux/apt-install.sh sway grim wtype

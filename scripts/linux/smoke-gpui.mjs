@@ -430,7 +430,7 @@ export function swayConfig({ width, height } = SWAY_OUTPUT) {
 }
 
 export function swayEnv(runtimeDir, base = process.env) {
-  const env = { ...base, XDG_RUNTIME_DIR: runtimeDir, WLR_BACKENDS: "headless", WLR_LIBINPUT_NO_DEVICES: "1", WLR_RENDERER: "pixman" };
+  const env = { ...base, XDG_RUNTIME_DIR: runtimeDir, WLR_BACKENDS: "headless", WLR_HEADLESS_OUTPUTS: "1", WLR_LIBINPUT_NO_DEVICES: "1", WLR_RENDERER: "pixman" };
   for (const name of COMPOSITOR_VARIABLES) delete env[name];
   return env;
 }
@@ -673,11 +673,20 @@ export const VIRTUAL_POINTER_MANAGER = "zwlr_virtual_pointer_manager_v1";
 export async function holdVirtualPointer(sway, { timeoutMs = 10_000 } = {}) {
   const socket = await new Promise((done, fail) => {
     const connection = net.createConnection(join(sway.runtimeDir, sway.name));
+    const timer = setTimeout(() => {
+      connection.destroy();
+      fail(new Error(`could not give the seat a pointer: no connection to ${sway.name} within ${timeoutMs} ms`));
+    }, timeoutMs);
+    timer.unref();
     connection.once("connect", () => {
+      clearTimeout(timer);
       connection.removeListener("error", fail);
       done(connection);
     });
-    connection.once("error", fail);
+    connection.once("error", (error) => {
+      clearTimeout(timer);
+      fail(error);
+    });
   });
   const wire = new WaylandWire(socket);
   try {
@@ -815,7 +824,7 @@ export function libwaylandPaths(maps) {
 
 function readProc(procRoot, pid, name, resolveLink = false) {
   try {
-    return resolveLink ? realpathSync(join(procRoot, String(pid), name)) : readFileSync(join(procRoot, String(pid), name), "latin1");
+    return resolveLink ? realpathSync(join(procRoot, String(pid), name)) : readFileSync(join(procRoot, String(pid), name), "utf8");
   } catch {
     return null;
   }
@@ -902,6 +911,10 @@ export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, 
     if (typed() !== TYPED_TEXT) throw new Error(`keyboard: wtype typed '${TYPED_TEXT}' once, but the field holds '${typed()}'`);
     if (inputs.length !== TYPED_TEXT.length) throw new Error(`keyboard: wtype typed ${TYPED_TEXT.length} characters, but the page saw ${inputs.length} input events`);
     results.push(`PASS  keyboard: wtype typed '${TYPED_TEXT}' through a virtual keyboard and the focused field holds it exactly once (${inputs.length} input events)`);
+    await waitTick(500);
+    const settledClicks = server.events("click").length;
+    if (settledClicks !== 1) throw new Error(`pointer: one swaymsg click at (${x},${y}) reached the page ${settledClicks} times by the end of the keyboard stage`);
+    results.push(`PASS  pointer: the page still counts exactly 1 click after the keyboard stage settled`);
   } finally {
     pointer.close();
   }
@@ -1403,11 +1416,18 @@ export async function runSmoke(options) {
       if (client) client.close();
       if (family) await family.stop();
       if (server) await server.close().catch(() => {});
-      if (sway) {
-        writeFileSync(join(outRoot, "sway.log"), sway.log(), "utf8");
-        await sway.stop();
+      try {
+        if (sway) {
+          try {
+            writeFileSync(join(outRoot, "sway.log"), sway.log(), "utf8");
+          } catch (error) {
+            results.push(`INFO  could not write sway.log: ${error.message}`);
+          }
+          await sway.stop();
+        }
+      } finally {
+        if (swayRuntime) rmSync(swayRuntime, { recursive: true, force: true });
       }
-      if (swayRuntime) rmSync(swayRuntime, { recursive: true, force: true });
       if (scratch) {
         try {
           rmSync(scratch, { recursive: true, force: true });

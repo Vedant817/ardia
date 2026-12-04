@@ -44,7 +44,8 @@ bool ShowWaylandPageInParent(BrowserWindowInterface* browser,
                              int y,
                              int width,
                              int height,
-                             double scale);
+                             double scale,
+                             bool size_from_frame);
 bool PlaceWaylandPage(BrowserWindowInterface* browser,
                       const WaylandPageRect& frame,
                       const WaylandPageRect& clip_in_frame,

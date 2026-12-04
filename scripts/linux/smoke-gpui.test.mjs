@@ -630,7 +630,7 @@ import { join } from "node:path";
 const log = ${JSON.stringify(join(dir, "wayland.log"))};
 const config = process.argv[process.argv.indexOf("-c") + 1];
 const pick = (names) => Object.fromEntries(names.map((name) => [name, process.env[name] ?? null]));
-writeFileSync(${JSON.stringify(join(dir, "sway.json"))}, JSON.stringify({ args: process.argv.slice(2), config: readFileSync(config, "utf8"), env: pick(["WLR_BACKENDS", "WLR_LIBINPUT_NO_DEVICES", "WLR_RENDERER", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"]) }));
+writeFileSync(${JSON.stringify(join(dir, "sway.json"))}, JSON.stringify({ pid: process.pid, args: process.argv.slice(2), config: readFileSync(config, "utf8"), env: pick(["WLR_BACKENDS", "WLR_HEADLESS_OUTPUTS", "WLR_LIBINPUT_NO_DEVICES", "WLR_RENDERER", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"]) }));
 const globals = ${JSON.stringify(globals)};
 const string = (text) => {
   const bytes = Buffer.from(text + "\\0");
@@ -704,7 +704,7 @@ if (args.includes("press")) {
 `);
 }
 
-function fakeWtype(dir, { times = 1 } = {}) {
+function fakeWtype(dir, { times = 1, lateClick = false } = {}) {
   return script(join(dir, "wtype"), `import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(join(dir, "wtype.log"))}, JSON.stringify({ args, wayland: process.env.WAYLAND_DISPLAY, runtime: process.env.XDG_RUNTIME_DIR }) + "\\n");
@@ -713,6 +713,7 @@ const origin = readFileSync(${JSON.stringify(join(dir, "page-origin"))}, "utf8")
 for (let index = 0; index < text.length; index += 1) {
   await fetch(origin + "/event?type=input&value=" + encodeURIComponent(text.slice(0, index + 1)) + "&seq=" + (100 + index));
 }
+if (${lateClick}) setTimeout(() => fetch(origin + "/event?type=click&count=2&seq=900"), 200);
 `);
 }
 
@@ -811,8 +812,8 @@ test("on Wayland the launch has no X display or inherited WAYLAND_SOCKET and lea
 test("sway runs headless on pixman with a 1280x1024 output, no Xwayland and no inherited display", () => {
   assert.match(swayConfig(), /^output \* mode 1280x1024 position 0 0 scale 1$/m);
   assert.match(swayConfig(), /^xwayland disable$/m);
-  const env = swayEnv("/run/s", { DISPLAY: ":1", WAYLAND_DISPLAY: "wayland-0", WAYLAND_SOCKET: "4", SWAYSOCK: "/x", KEEP: "1" });
-  assert.deepEqual([env.WLR_BACKENDS, env.WLR_LIBINPUT_NO_DEVICES, env.WLR_RENDERER, env.XDG_RUNTIME_DIR, env.KEEP], ["headless", "1", "pixman", "/run/s", "1"]);
+  const env = swayEnv("/run/s", { DISPLAY: ":1", WAYLAND_DISPLAY: "wayland-0", WAYLAND_SOCKET: "4", SWAYSOCK: "/x", WLR_HEADLESS_OUTPUTS: "2", KEEP: "1" });
+  assert.deepEqual([env.WLR_BACKENDS, env.WLR_HEADLESS_OUTPUTS, env.WLR_LIBINPUT_NO_DEVICES, env.WLR_RENDERER, env.XDG_RUNTIME_DIR, env.KEEP], ["headless", "1", "1", "pixman", "/run/s", "1"]);
   for (const name of ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK"]) assert.equal(name in env, false, name);
 });
 
@@ -828,6 +829,7 @@ test("sway starts in a private runtime folder, proves its output size over IPC a
   const seen = JSON.parse(readFileSync(join(dir, "sway.json"), "utf8"));
   assert.deepEqual(seen.args, ["-c", join(runtime, "sway.config")]);
   assert.equal(seen.env.WLR_BACKENDS, "headless");
+  assert.equal(seen.env.WLR_HEADLESS_OUTPUTS, "1");
   assert.equal(seen.env.XDG_RUNTIME_DIR, runtime);
   const pid = Number(/sway-ipc\.\d+\.(\d+)\.sock$/.exec(sway.ipc)[1]);
   assert.equal(alive(pid), true);
@@ -959,11 +961,26 @@ test("/proc maps prove the browser process loaded only the packaged libwayland-c
   assert.equal(browser.pid, 10);
   assert.deepEqual(mapping.map((row) => row.pid), [10, 11, 12]);
   const check = (root, pids = [10, 11]) => () => checkWaylandMappings({ pids, procRoot: root, chrome: join(runtime, "chrome"), library: join(runtime, "libwayland-client.so.0") });
-  assert.throws(check(proc("two", { 10: { exe: chrome, args: [chrome], maps: [packaged, system] } }), [10]), new RegExp(`browser process 10 maps ${packaged}, ${system}, not only the packaged`));
+  const saying = (text) => (error) => error instanceof Error && error.message.includes(text);
+  assert.throws(check(proc("two", { 10: { exe: chrome, args: [chrome], maps: [packaged, system] } }), [10]), saying(`browser process 10 maps ${packaged}, ${system}, not only the packaged`));
   assert.throws(check(proc("system", { 10: { exe: chrome, args: [chrome], maps: [system] } }), [10]), /browser process 10 maps .*libwayland-client\.so\.0\.22\.0, not only the packaged/);
   assert.throws(check(proc("none", { 10: { exe: chrome, args: [chrome], maps: [] } }), [10]), /browser process 10 maps no libwayland-client/);
   assert.throws(check(proc("renderers", { 11: { exe: chrome, args: [chrome, "--type=renderer"], maps: [packaged] } }), [11]), /shows 0 browser processes/);
   assert.throws(check(proc("stray", { 10: { exe: chrome, args: [chrome], maps: [packaged] }, 11: { exe: chrome, args: [chrome, "--type=gpu-process"], maps: [system] } })), /chrome process 11 maps .*0\.22\.0, not only the packaged/);
+});
+
+test("/proc maps match a packaged path with non-ASCII characters", (t) => {
+  const dir = makeTempDir(t);
+  const runtime = join(dir, "Ardia Bücher [ß]/lib/ardia");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, "chrome"), "bin");
+  writeFileSync(join(runtime, "libwayland-client.so.0"), "so");
+  const chrome = realpathSync(join(runtime, "chrome"));
+  const packaged = realpathSync(join(runtime, "libwayland-client.so.0"));
+  const root = join(dir, "proc");
+  procEntry(root, 10, { exe: chrome, args: [chrome], maps: [packaged] });
+  const { browser } = checkWaylandMappings({ pids: [10], procRoot: root, chrome: join(runtime, "chrome"), library: join(runtime, "libwayland-client.so.0") });
+  assert.deepEqual(browser.mapped, [packaged]);
 });
 
 test("the Wayland smoke runs Ardia on sway with no X display, sees its page drawn, clicks and types into it, and checks which libwayland it loaded", async (t) => {
@@ -1001,6 +1018,7 @@ test("the Wayland smoke runs Ardia on sway with no X display, sees its page draw
   assert.match(summary, /PASS  headless sway serving wayland-1 on a 1280x1024 output \(HEADLESS-1\), with no X display/);
   assert.match(summary, /PASS  grim: the page's colour pattern fills its 1000x900 viewport at \(240,100\) on the 1280x1024 output, 100\.0% solid \(wayland-page\.png\)/);
   assert.match(summary, /PASS  pointer: swaymsg clicked the page's field at \(480,180\) through the seat's cursor and the page counted exactly 1 click/);
+  assert.match(summary, /PASS  pointer: the page still counts exactly 1 click after the keyboard stage settled/);
   assert.match(summary, new RegExp(`PASS  keyboard: wtype typed '${TYPED_TEXT}' through a virtual keyboard and the focused field holds it exactly once \\(${TYPED_TEXT.length} input events\\)`));
   assert.match(summary, /PASS  \/proc maps: the browser process \d+ maps only the packaged libwayland-client\.so\.0/);
   assert.match(summary, /PASS  pages ran natively on Wayland \(wayland-1\)/);
@@ -1032,6 +1050,31 @@ test("a page that never draws fails the Wayland smoke and keeps the blank frame"
 
 test("one click that reaches the page twice fails the Wayland smoke", async (t) => {
   await failingWaylandSmoke(t, (dir) => ({ swaymsg: fakeSwaymsg(dir, { clicks: 2 }) }), /pointer: one swaymsg click at \(480,180\) reached the page 2 times/);
+});
+
+test("a duplicate click that reaches the page late, during the keyboard stage, fails the Wayland smoke", async (t) => {
+  await failingWaylandSmoke(t, (dir) => ({ wtype: fakeWtype(dir, { lateClick: true }) }), /pointer: one swaymsg click at \(480,180\) reached the page 2 times by the end of the keyboard stage/);
+});
+
+test("sway is stopped and its runtime folder removed even when sway.log can't be written", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  const procRoot = join(dir, "proc");
+  const runtime = waylandApp(dir, procRoot);
+  writeFileSync(join(runtime, "libwayland-client.so.0"), "so");
+  mkdirSync(join(out, "sway.log"), { recursive: true });
+  const res = await runSmoke(waylandOptions(dir, out, procRoot));
+  const sway = JSON.parse(readFileSync(join(dir, "sway.json"), "utf8"));
+  t.after(() => {
+    if (alive(sway.pid)) process.kill(sway.pid, "SIGKILL");
+  });
+  assert.equal(res.ok, true, res.results.join("\n"));
+  assert.ok(res.results.some((line) => line.startsWith("INFO  could not write sway.log: ")), res.results.join("\n"));
+  const stopped = Date.now() + 5_000;
+  while (alive(sway.pid) && Date.now() < stopped) await new Promise((done) => setTimeout(done, 20));
+  assert.equal(alive(sway.pid), false);
+  assert.equal(existsSync(sway.env.XDG_RUNTIME_DIR), false);
+  assert.ok(existsSync(join(out, "results.json")));
 });
 
 test("a click that never reaches the page fails the Wayland smoke", async (t) => {

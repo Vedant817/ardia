@@ -2,7 +2,7 @@
 
 Status: design A, implemented (#6716, milestone L5 of #5077). Pinned to Chromium 158.0.8127.88.
 
-## Today
+## Before native Wayland embedding
 
 - `libardia_app.so` (GPUI, `crates/ardia-app-host`) runs inside `chrome` on Chromium's UI loop. It reaches the engine through `ArdiaEngineApi` v2 (`postTask`, `watchFd`, `attachWindow`, `setDisplayDispatch`).
 - GPUI owns each toplevel. Each page is a Chromium `Browser` whose X11 window is reparented into GPUI's XID and placed with `tab.show{frame}` (`ac_linux_app_host.cc`, `ac_linux_x11_host.cc`).
@@ -62,10 +62,10 @@ Chromium renders pages offscreen and exports DMA-BUFs, and GPUI imports them as 
 
 ## How it behaves (as built)
 
-- **Show.** `tab.show` attaches the page to the host, sizes it, then shows its widget inactive; it reports success only once the page is visible. Hiding an app-owned page keeps it attached, as on X11. GPUI then sends each page's logical frame and visible clip with `page.place`, and the engine sizes the page from that same frame.
+- **Show.** GPUI starts on the shared display only when the compositor offers `wl_subcompositor` and `wp_viewporter`, so it can always give a page its subsurface role and clip it. `tab.show` attaches the page to the host and shows its widget inactive; it reports success only once the page is visible. Hiding an app-owned page keeps it attached, as on X11, and dismisses its popups. GPUI sends each page's logical frame and visible clip with `page.place`, and only that frame sizes an app-owned page; the clip only crops it.
 - **Dispatch.** GPUI dispatches its own queue after every Chromium dispatch, after every Chromium UI-thread roundtrip, and at the end of every attached turn, so events a Mesa or GPUI read moved into GPUI's queue never wait. A flush that would block retries when the socket is writable.
-- **Keys.** Both clients receive every key on the host surface. While a page owns the keyboard, Chromium holds each key until GPUI has seen the same event; GPUI offers it to `on_key_down_before_native_view`, and a key GPUI uses is claimed (`keyboard.claim`), so Chromium drops it and its release. GPUI cancels key repeat and turns its `text-input-v3` off before a page takes the keyboard, and back on when the chrome takes it back.
-- **Focus back.** A page activated by touch, or by the engine's `focus` call, and a page that goes away reach GPUI through the long-lived `wayland.watchPages` host call.
+- **Keys.** Both clients receive every key on the host surface. While a page owns the keyboard, Chromium holds each key, and every modifier and focus change after it, in order until GPUI has seen the same events, and replays a key only to the window it was meant for. GPUI offers each key to `on_key_down_before_native_view`, and a key GPUI uses is claimed (`keyboard.claim`), so Chromium drops it and its release on whatever route the release takes. GPUI cancels key repeat and turns its `text-input-v3` off before a page takes the keyboard, and back on when the chrome takes it back.
+- **Focus back.** A page activated by a press or touch takes the keyboard only after GPUI has dispatched the same events and has been told, synchronously, through the long-lived `wayland.watchPages` host call, so GPUI's text input is off before the page's comes on. The engine's `focus` call and a page that goes away reach GPUI the same way.
 - **Teardown.** A GPUI window detaches from the engine before it destroys its shell objects, so the engine dismisses page popups while their parent still exists; a popup whose page has no host fails instead of crashing.
 - **Clip.** The page's root surface is cropped through its own `wp_viewport` to the visible part, and pointer and touch locations are shifted back into page coordinates. Known limits while a page is partly clipped: drag-and-drop locations and Chromium's own overlay subsurfaces aren't shifted.
 - **Dialogs.** A page's normal-level dialog windows take the host's `xdg_toplevel` as their parent; PiP (floating) and DevTools (no parent) stay independent.

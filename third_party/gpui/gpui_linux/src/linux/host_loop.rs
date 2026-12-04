@@ -30,7 +30,7 @@ pub trait HostLoop {
 
     fn request_quit(&self);
 
-    fn wayland_display(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+    fn wayland_display(&self) -> Option<HostWaylandDisplay> {
         None
     }
 
@@ -48,17 +48,23 @@ pub trait HostLoop {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LogicalRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
+pub struct HostWaylandDisplay(std::ptr::NonNull<std::ffi::c_void>);
+
+impl HostWaylandDisplay {
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn new(display: std::ptr::NonNull<std::ffi::c_void>) -> Self {
+        Self(display)
+    }
+
+    pub fn as_ptr(self) -> *mut std::ffi::c_void {
+        self.0.as_ptr()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeViewFrame {
-    pub frame: LogicalRect,
-    pub visible: LogicalRect,
+    pub frame: gpui::Bounds<i32>,
+    pub visible: gpui::Bounds<i32>,
     pub scale: f32,
 }
 

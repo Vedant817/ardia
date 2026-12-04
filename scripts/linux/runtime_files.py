@@ -217,8 +217,13 @@ def search_path(facts):
     return facts.runpath or facts.rpath
 
 
+def is_origin_entry(entry):
+    return entry.replace('${ORIGIN}', '$ORIGIN').rstrip('/') in ORIGIN_ENTRIES
+
+
 def finds_beside_itself(facts):
-    return any(entry.replace('${ORIGIN}', '$ORIGIN').rstrip('/') in ORIGIN_ENTRIES for entry in search_path(facts))
+    entries = search_path(facts)
+    return bool(entries) and is_origin_entry(entries[0])
 
 
 def shared_wayland_problems(directory):
@@ -238,7 +243,7 @@ def shared_wayland_problems(directory):
     problems = []
     if not finds_beside_itself(facts):
         found = ':'.join(search_path(facts)) or 'none'
-        problems.append(f'chrome needs {SHARED_WAYLAND}, but its RUNPATH/RPATH ({found}) has no $ORIGIN, so it would load the system libwayland')
+        problems.append(f'chrome needs {SHARED_WAYLAND}, but its RUNPATH/RPATH ({found}) does not search $ORIGIN first, so it would load the system libwayland')
     if not library.is_file():
         problems.append(f'chrome needs {SHARED_WAYLAND}, which is missing, so Ardia could not start even on X11')
         return problems

@@ -75,10 +75,11 @@ class SharedWaylandContractTests(unittest.TestCase):
         problems, directory = self.problems(chrome(), shared_wayland())
         self.assertEqual(problems, [])
         self.assertIn(WAYLAND, runtime_files.select(directory))
-        for search in ('$ORIGIN/', '${ORIGIN}', '/opt/elsewhere:$ORIGIN', '$ORIGIN/.'):
+        for search in ('$ORIGIN/', '${ORIGIN}', '$ORIGIN:/opt/elsewhere', '$ORIGIN/.', '${ORIGIN}/./:/usr/lib', '$ORIGIN/.:$ORIGIN'):
             with self.subTest(search):
                 self.assertEqual(self.problems(chrome(runpath=search), shared_wayland())[0], [])
         self.assertEqual(self.problems(chrome(runpath=None, rpath='$ORIGIN'), shared_wayland())[0], [])
+        self.assertEqual(self.problems(chrome(runpath='$ORIGIN', rpath='/usr/lib'), shared_wayland())[0], [])
 
     def test_chrome_that_needs_the_library_refuses_an_engine_without_it(self):
         problems, directory = self.problems(chrome())
@@ -89,11 +90,13 @@ class SharedWaylandContractTests(unittest.TestCase):
         self.assertIn('which is missing', ' '.join(runtime_files.runtime_problems(directory)))
 
     def test_chrome_must_find_the_library_beside_itself(self):
-        for runpath, rpath in ((None, None), ('/usr/lib', None), ('$ORIGIN/../lib', None), (None, '/usr/lib'), ('/usr/lib', '$ORIGIN')):
+        for runpath, rpath in ((None, None), ('/usr/lib', None), ('$ORIGIN/../lib', None), (None, '/usr/lib'), ('/usr/lib', '$ORIGIN'),
+                               ('/usr/lib/x86_64-linux-gnu:$ORIGIN', None), ('/opt/elsewhere:${ORIGIN}', None), (':$ORIGIN', None),
+                               ('$ORIGIN/../lib:$ORIGIN', None), (None, '/usr/lib:$ORIGIN'), ('/usr/lib:$ORIGIN', '$ORIGIN')):
             with self.subTest(runpath=runpath, rpath=rpath):
                 problems, _ = self.problems(chrome(runpath=runpath, rpath=rpath), shared_wayland())
                 self.assertEqual(len(problems), 1, problems)
-                self.assertRegex(problems[0], r'its RUNPATH/RPATH \(.*\) has no \$ORIGIN, so it would load the system libwayland')
+                self.assertRegex(problems[0], r'its RUNPATH/RPATH \(.*\) does not search \$ORIGIN first, so it would load the system libwayland')
 
     def test_the_library_must_carry_the_soname(self):
         for soname in (None, 'libwayland-client.so', 'libwayland-client.so.1'):

@@ -409,7 +409,7 @@ impl LinuxPlatform {
     #[cfg(feature = "wayland")]
     fn new_attached_wayland(
         host: Rc<dyn HostLoop>,
-        display: std::ptr::NonNull<std::ffi::c_void>,
+        display: crate::linux::HostWaylandDisplay,
     ) -> anyhow::Result<Rc<Self>> {
         let environment = GraphicalEnvironment::detect();
         let platform = Self::attached_shell(host.clone(), WindowingModes::WAYLAND);

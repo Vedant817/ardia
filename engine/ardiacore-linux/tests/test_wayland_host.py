@@ -42,13 +42,31 @@ class WaylandHostTests(unittest.TestCase):
 
     def test_the_shared_display_is_advertised_only_with_threaded_polling(self):
         platform = added_lines(PATCH.read_text(), 'ui/ozone/platform/wayland/ozone_platform_wayland.cc')
-        self.assertNotRegex(platform, r'^\s*SetArdiaWaylandConnection\(connection_\.get\(\)\);\s*$')
+        self.assertNotRegex(platform, r'(?m)^\s*SetArdiaWaylandConnection\(connection_\.get\(\)\);\s*$')
         self.assertIn('shares_display', platform)
 
     def test_a_popup_with_no_hosted_parent_fails_instead_of_crashing(self):
         popup = added_lines(PATCH.read_text(), 'ui/ozone/platform/wayland/host/xdg_popup.cc')
         self.assertIn('return false;', popup)
         self.assertIn('host_xdg_surface()', popup)
+
+
+    def test_the_shared_libwayland_links_one_exported_copy_of_its_sources(self):
+        gn = added_lines(PATCH.read_text(), 'third_party/wayland/BUILD.gn')
+        shared = gn[gn.index('shared_library("wayland_client_shared")'):]
+        shared = shared[:shared.index('\n    }\n')]
+        deps = shared[shared.index('deps = ['):]
+        deps = deps[:deps.index(']')]
+        for linked in (':wayland_client_protocol"', ':wayland_util"', ':wayland_private"', ':wayland_protocol_c"'):
+            self.assertNotIn(linked, deps, linked)
+        for source in ('src/src/wayland-util.c', 'src/src/connection.c', 'src/src/wayland-client.c'):
+            self.assertIn(source, shared, source)
+        self.assertIn(':wayland_client_protocol_shared_header', deps)
+
+    def test_the_hosted_window_header_includes_only_headers_that_exist(self):
+        header = added_lines(PATCH.read_text(), 'ui/ozone/platform/wayland/host/wayland_hosted_window.h')
+        self.assertNotIn('ui/gfx/native_widget_types.h', header)
+        self.assertIn('ui/gfx/native_ui_types.h', header)
 
 
 if __name__ == '__main__':

@@ -531,6 +531,15 @@ pub(crate) fn mapped_wayland_clients(maps: &str) -> Vec<String> {
     found
 }
 
+fn load_wayland_client() -> anyhow::Result<()> {
+    let handle = unsafe { libc::dlopen(c"libwayland-client.so.0".as_ptr(), libc::RTLD_NOW) };
+    anyhow::ensure!(
+        !handle.is_null(),
+        "libwayland-client.so.0 can't be loaded, so the app can't share the engine's Wayland display"
+    );
+    Ok(())
+}
+
 pub(crate) fn ensure_one_wayland_client() -> anyhow::Result<()> {
     let maps = std::fs::read_to_string("/proc/self/maps")
         .context("reading /proc/self/maps to check which libwayland-client is loaded")?;
@@ -547,7 +556,7 @@ pub(crate) enum WaylandSourceKind {
     Socket(Option<UnixStream>),
     Host(
         Rc<dyn crate::linux::HostLoop>,
-        std::ptr::NonNull<std::ffi::c_void>,
+        crate::linux::HostWaylandDisplay,
     ),
 }
 
@@ -1066,6 +1075,9 @@ impl Drop for WaylandConnection {
             )
         };
         if let Some(host) = host {
+            if let Some(watch) = host.flush_retry.take() {
+                host.host.unwatch(watch);
+            }
             super::set_attached_host(None);
             host.host.set_display_dispatch(None);
         }
@@ -1160,6 +1172,8 @@ impl WaylandConnection {
     ) -> anyhow::Result<Self> {
         let (conn, host) = match source {
             WaylandSourceKind::Host(host, display) => {
+                load_wayland_client()?;
+                ensure_one_wayland_client()?;
                 let backend = unsafe {
                     wayland_backend::client::Backend::from_foreign_display(display.as_ptr().cast())
                 };
@@ -1239,6 +1253,16 @@ impl WaylandConnection {
             frame_ping,
         )
         .context("failed to bind required Wayland globals")?;
+        if host.is_some() {
+            anyhow::ensure!(
+                globals.subcompositor.is_some(),
+                "the compositor has no wl_subcompositor, so pages can't be placed in the app's windows"
+            );
+            anyhow::ensure!(
+                globals.viewporter.is_some(),
+                "the compositor has no wp_viewporter, so pages can't be clipped to the app's layout"
+            );
+        }
 
         let data_device = globals
             .data_device_manager
@@ -1423,7 +1447,6 @@ impl WaylandConnection {
             .log_err();
 
         if let Some(host) = host {
-            ensure_one_wayland_client()?;
             let queue: HostQueue = Rc::new(RefCell::new(event_queue));
             let flush_retry = Rc::new(Cell::new(None));
             host.set_display_dispatch(Some(Box::new({

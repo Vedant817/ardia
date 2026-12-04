@@ -1855,14 +1855,16 @@ class LinuxAppHost : public BrowserCollectionObserver,
   bool PlacePage(uint32_t page_xid,
                  uint64_t parent,
                  const FrameRect& rect,
-                 Browser* browser) {
+                 Browser* browser,
+                 bool size_from_frame = true) {
     if (parent == 0) {
       return false;
     }
     if (IsRunningOnWayland()) {
       return ShowWaylandPageInParent(browser, parent, rect.x, rect.y,
                                      rect.width, rect.height,
-                                     DeviceScaleForBrowser(browser));
+                                     DeviceScaleForBrowser(browser),
+                                     size_from_frame);
     }
     return parent <= 0xFFFFFFFFu &&
            ShowX11PageInParent(page_xid, static_cast<uint32_t>(parent), rect.x,
@@ -2036,7 +2038,8 @@ class LinuxAppHost : public BrowserCollectionObserver,
         !WaylandPageAttachedTo(browser, parent)) {
       const bool reattached =
           hosted.place.width > 0 && hosted.place.height > 0 &&
-          PlacePage(page_xid, parent, hosted.place, browser);
+          PlacePage(page_xid, parent, hosted.place, browser,
+                    !hosted.app_owned_placement);
       if (!reattached) {
         return ErrorDict("the page has no frame to show in this window");
       }
@@ -2053,11 +2056,13 @@ class LinuxAppHost : public BrowserCollectionObserver,
       if (!rect) {
         return ErrorDict("bad arguments");
       }
-      if (!PlacePage(page_xid, parent, *rect, browser)) {
+      if (!PlacePage(page_xid, parent, *rect, browser,
+                     !hosted.app_owned_placement)) {
         if (!hosted.shown.empty()) {
           const bool restored =
               hosted.place.width > 0 && hosted.place.height > 0 &&
-              PlacePage(page_xid, hosted.parent, hosted.place, browser);
+              PlacePage(page_xid, hosted.parent, hosted.place, browser,
+                        !hosted.app_owned_placement);
           if (!restored) {
             HidePage(browser, hosted, false);
           }
@@ -2393,7 +2398,16 @@ class LinuxAppHost : public BrowserCollectionObserver,
       const uint32_t page_xid = X11WindowOf(browser);
       if (IsRunningOnWayland()) {
         SetWaylandPageKeyboard(browser, true);
-        NotePage(WaylandPageSurfaceOf(browser), false);
+        ui_task_runner_->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](base::WeakPtr<LinuxAppHost> host, uintptr_t page) {
+                  if (host) {
+                    host->NotePage(reinterpret_cast<void*>(page), false);
+                  }
+                },
+                weak_factory_.GetWeakPtr(),
+                reinterpret_cast<uintptr_t>(WaylandPageSurfaceOf(browser))));
       } else if (page_xid != 0 && !BackgroundInstance()) {
         FocusX11PageWindow(page_xid);
       }

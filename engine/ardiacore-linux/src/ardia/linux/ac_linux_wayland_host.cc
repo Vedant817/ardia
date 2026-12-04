@@ -32,6 +32,7 @@ bool ArdiaWaylandHostedAttach(gfx::AcceleratedWidget widget,
                               int offset_x_dip,
                               int offset_y_dip);
 void ArdiaWaylandHostedDetach(gfx::AcceleratedWidget widget);
+void ArdiaWaylandHostedDismissPopups(gfx::AcceleratedWidget widget);
 void ArdiaWaylandHostedSetClip(gfx::AcceleratedWidget widget,
                                int x_dip,
                                int y_dip,
@@ -166,7 +167,8 @@ bool ShowWaylandPageInParent(BrowserWindowInterface* browser,
                              int y,
                              int width,
                              int height,
-                             double scale) {
+                             double scale,
+                             bool size_from_frame) {
 #if BUILDFLAG(SUPPORTS_OZONE_WAYLAND)
   const std::optional<WaylandHostWindow> host = WaylandHostOf(parent);
   const gfx::AcceleratedWidget widget = WidgetOf(browser);
@@ -179,8 +181,10 @@ bool ShowWaylandPageInParent(BrowserWindowInterface* browser,
                                     ToDip(y, scale))) {
     return false;
   }
-  tree_host->SetBoundsInPixels(
-      gfx::Rect(0, 0, std::max(1, width), std::max(1, height)));
+  if (size_from_frame) {
+    tree_host->SetBoundsInPixels(
+        gfx::Rect(0, 0, std::max(1, width), std::max(1, height)));
+  }
   return ShowInactiveIfHidden(browser) &&
          ui::ArdiaWaylandHostedSurface(widget) != nullptr;
 #else
@@ -231,6 +235,7 @@ void HideWaylandPage(BrowserWindowInterface* browser, bool detach) {
   }
   SetWaylandPageKeyboard(browser, false);
   if (!detach) {
+    ui::ArdiaWaylandHostedDismissPopups(widget);
     return;
   }
   ui::ArdiaWaylandHostedDetach(widget);
