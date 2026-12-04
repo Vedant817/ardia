@@ -684,7 +684,7 @@
    for (auto* tracing : protocol::TracingHandler::ForAgentHost(this)) {
      tracing->ReadyToCommitNavigation(request);
    }
-@@ -1248,4 +1268,17 @@
+@@ -1248,4 +1268,24 @@
    });
  }
 
@@ -699,6 +699,13 @@
 +              frame->UpdateSubresourceLoaderFactories();
 +            }
 +          });
++}
++
++bool ArdiaIsCurrentDocument(RenderFrameHost* frame,
++                            const base::UnguessableToken& document) {
++  return frame && static_cast<RenderFrameHostImpl*>(frame)
++                          ->GetDocumentToken()
++                          .value() == document;
 +}
 +
  }  // namespace content
