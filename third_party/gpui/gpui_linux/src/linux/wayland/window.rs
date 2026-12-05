@@ -2413,8 +2413,8 @@ fn add_rounded_rect(
     }
 }
 
-fn double_click_zooms(is_resizable: bool, is_fullscreen: bool) -> bool {
-    is_resizable && !is_fullscreen
+fn double_click_zooms(is_resizable: bool, _is_fullscreen: bool) -> bool {
+    is_resizable
 }
 
 #[cfg(test)]

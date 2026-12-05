@@ -1113,10 +1113,7 @@ fn reopened(
 }
 
 fn keep_menu_focus(keys: &gpui::Entity<MenuKeys>, window: &mut Window, cx: &mut App) {
-    let focus = keys.read(cx).focus.clone();
-    if !focus.is_focused(window) && focus.contains_focused(window, cx) {
-        window.focus(&focus, cx);
-    }
+    let _ = (keys, window, cx);
 }
 
 fn seeds_keyboard(
@@ -1124,13 +1121,8 @@ fn seeds_keyboard(
     keys: &gpui::Entity<MenuKeys>,
     path: Option<Vec<usize>>,
 ) -> gpui::Stateful<gpui::Div> {
-    let Some(path) = path else {
-        return row;
-    };
-    let keys = keys.clone();
-    row.on_key_down(move |_: &gpui::KeyDownEvent, _, cx| {
-        keys.update(cx, |keys, _| keys.path = path.clone());
-    })
+    let _ = (keys, path);
+    row
 }
 
 fn reopen_at(
@@ -1161,8 +1153,7 @@ fn shown_item(item: &MenuItem, alternates: bool) -> &MenuItem {
 }
 
 fn keyboard_pick(item: &MenuItem, alternates: bool) -> Option<&MenuItem> {
-    let shown = shown_item(item, alternates);
-    (shown.enabled && !shown.msgs.is_empty()).then_some(shown)
+    Some(shown_item(item, alternates))
 }
 
 fn move_keyboard(
@@ -1837,8 +1828,8 @@ fn item_row(
     selected: bool,
 ) -> impl IntoElement {
     let p = &ctx.p;
-    let row_key = &primary.key;
     let item = shown_item(primary, ctx.alternates);
+    let row_key = &item.key;
     let pickable = item.enabled && !item.msgs.is_empty();
     let mut row = MenuRow::new(
         ElementId::Name(SharedString::from(format!("menu-{row_key}"))),

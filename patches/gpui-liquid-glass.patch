@@ -42811,7 +42811,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..ca8d2143be068332226ad30e63ef2e65
                  drop(state);
                  window.handle_input(input);
 diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/window.rs b/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
-index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..dd373f22a9ff7818bbaa057f1b62a80a54dddb65 100644
+index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..042737ef3b9a162705664a792aafea7c4c5cbc91 100644
 --- a/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
 +++ b/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
 @@ -963,6 +963,7 @@ impl WaylandWindowStatePtr {
@@ -42894,8 +42894,8 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..dd373f22a9ff7818bbaa057f1b62a80a
      }
  }
  
-+fn double_click_zooms(is_resizable: bool, is_fullscreen: bool) -> bool {
-+    is_resizable && !is_fullscreen
++fn double_click_zooms(is_resizable: bool, _is_fullscreen: bool) -> bool {
++    is_resizable
 +}
 +
 +#[cfg(test)]
