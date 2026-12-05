@@ -39405,7 +39405,7 @@ index cbc962bcffe742c4a2f7ba84906eaf68aa3ff77d..6786124ff5e41b3df7164ae4f4aebe7b
  use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
  
 diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/client.rs b/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
-index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7ddcd458e7 100644
+index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..bc11e39448a61f4cc58b78e7124a87ce275d74f3 100644
 --- a/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
 +++ b/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
 @@ -1,5 +1,5 @@
@@ -39440,7 +39440,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
              fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
              decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
              layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
-@@ -419,6 +421,160 @@ pub(crate) struct WaylandClientState {
+@@ -419,6 +421,164 @@ pub(crate) struct WaylandClientState {
      registrations: Vec<RegistrationToken>,
      pub common: Rc<RefCell<LinuxCommon>>,
      ime_enabled: Option<bool>,
@@ -39529,6 +39529,10 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
 +    }
 +}
 +
++pub(crate) fn reenables_ime(text_input_entered: bool, focused_page_has_keyboard: bool) -> bool {
++    text_input_entered && !focused_page_has_keyboard
++}
++
 +pub(crate) fn claims_key(
 +    page_has_keyboard: bool,
 +    window_has_pages: bool,
@@ -39601,7 +39605,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
  }
  
  struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
-@@ -689,7 +845,9 @@ impl WaylandClientStatePtr {
+@@ -689,7 +849,9 @@ impl WaylandClientStatePtr {
              return false;
          };
  
@@ -39612,7 +39616,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
          let uri_list = file_uri_list(paths);
          if uri_list.is_empty() {
              return false;
-@@ -747,6 +905,46 @@ impl WaylandClientStatePtr {
+@@ -747,6 +909,51 @@ impl WaylandClientStatePtr {
          }
      }
  
@@ -39641,17 +39645,22 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
 +    }
 +
 +    pub(crate) fn native_view_gave_back_keyboard(&self) {
-+        let entered = self
++        let reenable = self
 +            .0
 +            .upgrade()
 +            .and_then(|client| {
-+                client
-+                    .try_borrow_mut()
-+                    .ok()
-+                    .map(|state| state.text_input_entered)
++                client.try_borrow_mut().ok().map(|state| {
++                    reenables_ime(
++                        state.text_input_entered,
++                        state
++                            .keyboard_focused_window
++                            .as_ref()
++                            .is_some_and(|window| window.native_keyboard()),
++                    )
++                })
 +            })
 +            .unwrap_or(false);
-+        if entered {
++        if reenable {
 +            self.enable_ime();
 +        }
 +    }
@@ -39659,7 +39668,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
      pub fn ime_enabled(&self) -> Option<bool> {
          let client = self.get_client();
          client.borrow().ime_enabled
-@@ -885,13 +1083,21 @@ pub struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
+@@ -885,13 +1092,21 @@ pub struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
  
  impl Drop for WaylandConnection {
      fn drop(&mut self) {
@@ -39682,7 +39691,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
          for token in registrations {
              loop_handle.remove(token);
          }
-@@ -978,23 +1184,38 @@ impl WaylandConnection {
+@@ -978,23 +1193,38 @@ impl WaylandConnection {
          handle: LoopHandle<'static, ()>,
          common: Rc<RefCell<LinuxCommon>>,
          environment: &GraphicalEnvironment,
@@ -39734,7 +39743,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
          let (globals, mut event_queue) = registry_queue_init::<WaylandClientStatePtr>(&conn)
              .context("failed to initialize Wayland registry")?;
          let qh = event_queue.handle();
-@@ -1049,6 +1270,16 @@ impl WaylandConnection {
+@@ -1049,6 +1279,16 @@ impl WaylandConnection {
              frame_ping,
          )
          .context("failed to bind required Wayland globals")?;
@@ -39751,7 +39760,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
  
          let data_device = globals
              .data_device_manager
-@@ -1141,6 +1372,9 @@ impl WaylandConnection {
+@@ -1141,6 +1381,9 @@ impl WaylandConnection {
              },
              registrations: Vec::new(),
              ime_enabled: None,
@@ -39761,7 +39770,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
          }));
  
          // From here on, `Drop` removes whatever was registered if a later step fails.
-@@ -1229,6 +1463,32 @@ impl WaylandConnection {
+@@ -1229,6 +1472,32 @@ impl WaylandConnection {
              .context("failed to receive initial Wayland state")
              .log_err();
  
@@ -39794,7 +39803,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
          client.register_source(
              handle.insert_source(WaylandSource::new(conn, event_queue), {
                  let mut client = pointer;
-@@ -1250,6 +1510,32 @@ impl WaylandConnection {
+@@ -1250,6 +1519,32 @@ impl WaylandConnection {
          Ok(())
      }
  
@@ -39827,7 +39836,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
      pub(crate) fn has_windows(&self) -> bool {
          !self.0.borrow().windows.is_empty()
      }
-@@ -1681,6 +1967,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
+@@ -1681,6 +1976,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
  delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
  delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
  delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
@@ -39836,7 +39845,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
  delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
  delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
  delegate_noop!(WaylandClientStatePtr: ignore wl_data_device_manager::WlDataDeviceManager);
-@@ -2141,9 +2429,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+@@ -2141,9 +2438,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
              }
              wl_keyboard::Event::Key {
                  serial,
@@ -39847,7 +39856,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
              } => {
                  if key_state == wl_keyboard::KeyState::Pressed {
                      let focused_surface = state
-@@ -2161,11 +2449,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+@@ -2161,11 +2458,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                  let Some(focused_window) = focused_window else {
                      return;
                  };
@@ -39880,7 +39889,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                  match key_state {
                      wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                          let mut keystroke =
-@@ -2238,7 +2546,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+@@ -2238,7 +2555,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                      let state = client.borrow();
                                      let is_repeating = id == state.repeat.current_id
                                          && state.repeat.current_keycode.is_some()
@@ -39892,7 +39901,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
  
                                      if !is_repeating || rate == 0 {
                                          return TimeoutAction::Drop;
-@@ -2257,6 +2568,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+@@ -2257,6 +2577,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                              .unwrap();
  
                          drop(state);
@@ -39903,7 +39912,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                          focused_window.handle_input(input);
                      }
                      wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
-@@ -2292,10 +2607,18 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+@@ -2292,10 +2616,18 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
          let mut state = client.borrow_mut();
          match event {
              zwp_text_input_v3::Event::Enter { .. } => {
@@ -39923,7 +39932,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                  drop(state);
                  this.disable_ime();
              }
-@@ -2304,6 +2627,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+@@ -2304,6 +2636,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                  let Some(window) = state.keyboard_focused_window.clone() else {
                      return;
                  };
@@ -39933,7 +39942,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
  
                  if let Some(commit_text) = text {
                      drop(state);
-@@ -2315,6 +2641,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+@@ -2315,6 +2650,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                                  modifiers: Modifiers::default(),
                                  key: commit_text.clone(),
                                  key_char: Some(commit_text),
@@ -39941,7 +39950,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                              },
                              is_held: false,
                              prefer_character_input: false,
-@@ -2334,6 +2661,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+@@ -2334,6 +2670,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                  let Some(window) = state.keyboard_focused_window.clone() else {
                      return;
                  };
@@ -39953,7 +39962,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
  
                  if let Some(text) = state.ime_pre_edit.take() {
                      drop(state);
-@@ -2403,6 +2735,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2403,6 +2744,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                  state.mouse_location = Some(position);
                  state.button_pressed = None;
  
@@ -39961,7 +39970,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                  if let Some(window) = get_window(&mut state, &surface.id()) {
                      state.mouse_focused_window = Some(window.clone());
  
-@@ -2434,6 +2767,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2434,6 +2776,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                  }
              }
              wl_pointer::Event::Leave { .. } => {
@@ -39969,7 +39978,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                  if let Some(focused_window) = state.mouse_focused_window.clone() {
                      let input = PlatformInput::MouseExited(MouseExitEvent {
                          position: state.mouse_location.unwrap(),
-@@ -2525,10 +2859,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2525,10 +2868,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                  let button = linux_button_to_gpui(button);
                  let Some(button) = button else { return };
                  if state.mouse_focused_window.is_none() {
@@ -39993,7 +40002,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                          if let Some(window) = state.keyboard_focused_window.clone() {
                              if state.composing && state.text_input.is_some() {
                                  drop(state);
-@@ -2706,6 +3053,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2706,6 +3062,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                  modifiers: state.modifiers,
                                  touch_phase: TouchPhase::Moved,
                                  source: ScrollSource::Pointer,
@@ -40001,7 +40010,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                              });
                              drop(state);
                              window.handle_input(input);
-@@ -2719,6 +3067,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+@@ -2719,6 +3076,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                              modifiers: state.modifiers,
                              touch_phase: TouchPhase::Moved,
                              source: ScrollSource::Pointer,
@@ -40009,7 +40018,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                          });
                          drop(state);
                          window.handle_input(input);
-@@ -2766,7 +3115,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+@@ -2766,7 +3124,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
          match event {
              zwp_pointer_gesture_pinch_v1::Event::Begin {
                  serial: _,
@@ -40018,7 +40027,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                  surface: _,
                  fingers: _,
              } => {
-@@ -2776,11 +3125,12 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+@@ -2776,11 +3134,12 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                      delta: 0.0,
                      modifiers: state.modifiers,
                      phase: TouchPhase::Started,
@@ -40032,7 +40041,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                  let new_absolute_scale = scale as f32;
                  let previous_scale = state.pinch_scale;
                  let zoom_delta = new_absolute_scale - previous_scale;
-@@ -2791,13 +3141,14 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+@@ -2791,13 +3150,14 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                      delta: zoom_delta,
                      modifiers: state.modifiers,
                      phase: TouchPhase::Moved,
@@ -40048,7 +40057,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                  cancelled: _,
              } => {
                  state.pinch_scale = 1.0;
-@@ -2806,6 +3157,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+@@ -2806,6 +3166,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                      delta: 0.0,
                      modifiers: state.modifiers,
                      phase: TouchPhase::Ended,
@@ -40056,7 +40065,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
                  });
                  drop(state);
                  window.handle_input(input);
-@@ -3203,6 +3555,64 @@ mod tests {
+@@ -3203,6 +3564,72 @@ mod tests {
  
      use super::*;
  
@@ -40076,6 +40085,14 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..471790b5bc4cb672624261b67a409b7d
 +            })
 +            .collect();
 +        assert_eq!(claimed, vec![true, true, true, false, false]);
++    }
++
++    #[test]
++    fn a_page_giving_back_the_keyboard_never_enables_ime_over_another_window_s_page() {
++        assert!(reenables_ime(true, false));
++        assert!(!reenables_ime(true, true));
++        assert!(!reenables_ime(false, false));
++        assert!(!reenables_ime(false, true));
 +    }
 +
 +    #[test]

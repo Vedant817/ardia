@@ -506,6 +506,10 @@ fn arm_flush_retry(
     }
 }
 
+pub(crate) fn reenables_ime(text_input_entered: bool, focused_page_has_keyboard: bool) -> bool {
+    text_input_entered && !focused_page_has_keyboard
+}
+
 pub(crate) fn claims_key(
     page_has_keyboard: bool,
     window_has_pages: bool,
@@ -930,17 +934,22 @@ impl WaylandClientStatePtr {
     }
 
     pub(crate) fn native_view_gave_back_keyboard(&self) {
-        let entered = self
+        let reenable = self
             .0
             .upgrade()
             .and_then(|client| {
-                client
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|state| state.text_input_entered)
+                client.try_borrow_mut().ok().map(|state| {
+                    reenables_ime(
+                        state.text_input_entered,
+                        state
+                            .keyboard_focused_window
+                            .as_ref()
+                            .is_some_and(|window| window.native_keyboard()),
+                    )
+                })
             })
             .unwrap_or(false);
-        if entered {
+        if reenable {
             self.enable_ime();
         }
     }
@@ -3571,6 +3580,14 @@ mod tests {
             })
             .collect();
         assert_eq!(claimed, vec![true, true, true, false, false]);
+    }
+
+    #[test]
+    fn a_page_giving_back_the_keyboard_never_enables_ime_over_another_window_s_page() {
+        assert!(reenables_ime(true, false));
+        assert!(!reenables_ime(true, true));
+        assert!(!reenables_ime(false, false));
+        assert!(!reenables_ime(false, true));
     }
 
     #[test]
