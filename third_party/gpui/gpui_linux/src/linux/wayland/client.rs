@@ -761,6 +761,12 @@ impl KeyRepeat {
         }
     }
 
+    fn keymap_replaced(&mut self) {
+        self.current_id += 1;
+        self.current_keycode = None;
+        self.page_repeat = false;
+    }
+
     fn set_rate(&mut self, characters_per_second: u32, delay: Duration) {
         self.characters_per_second = characters_per_second;
         self.delay = delay;
@@ -770,13 +776,21 @@ impl KeyRepeat {
     }
 }
 
-fn keyboard_state_changed(
-    old_modifiers: (Modifiers, Capslock),
-    new_modifiers: (Modifiers, Capslock),
-    old_layout: u32,
-    new_layout: u32,
-) -> bool {
-    old_modifiers != new_modifiers || old_layout != new_layout
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EffectiveKeyboard {
+    mods: xkb::ModMask,
+    layout: xkb::LayoutIndex,
+}
+
+fn effective_keyboard(state: &xkb::State) -> EffectiveKeyboard {
+    EffectiveKeyboard {
+        mods: state.serialize_mods(xkb::STATE_MODS_EFFECTIVE),
+        layout: state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+    }
+}
+
+fn keyboard_state_changed(old: EffectiveKeyboard, new: EffectiveKeyboard) -> bool {
+    old.mods != new.mods || old.layout != new.layout
 }
 
 fn post_repeating(
@@ -1085,7 +1099,14 @@ impl WaylandClientStatePtr {
         let used = same_press
             && window.native_keyboard()
             && window.offer_key_before_native_view(held.clone());
-        page_key_repeats(same_press, window.native_keyboard(), used)
+        let still_same_press = client
+            .try_borrow()
+            .is_ok_and(|state| state.repeat.page_repeat_is_current(id, keycode));
+        page_key_repeats(
+            same_press && still_same_press,
+            window.native_keyboard(),
+            used,
+        )
     }
 
     fn keyboard_moved_in_batch(&self) -> bool {
@@ -2560,6 +2581,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     .flatten()
                     .expect("Failed to create keymap")
                 };
+                state.repeat.keymap_replaced();
                 state.keymap_state = Some(xkb::State::new(&keymap));
                 state.compose_state = get_xkb_compose_state(&xkb_context);
                 drop(state);
@@ -2602,20 +2624,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
-                let old_modifiers = (state.modifiers, state.capslock);
                 let keymap_state = state.keymap_state.as_mut().unwrap();
+                let old_keyboard = effective_keyboard(keymap_state);
                 let old_layout =
                     keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
                 keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                let new_keyboard = effective_keyboard(keymap_state);
                 state.modifiers = modifiers_from_xkb(keymap_state);
                 let keymap_state = state.keymap_state.as_mut().unwrap();
                 state.capslock = capslock_from_xkb(keymap_state);
-                if keyboard_state_changed(
-                    old_modifiers,
-                    (state.modifiers, state.capslock),
-                    old_layout,
-                    group,
-                ) {
+                if keyboard_state_changed(old_keyboard, new_keyboard) {
                     state.repeat.stop_page_repeat();
                 }
 
@@ -3848,24 +3866,52 @@ mod tests {
         assert_eq!(ticks.get(), 3);
     }
 
+    const SHIFT: xkb::ModMask = 1 << 0;
+    const CAPS_LOCK: xkb::ModMask = 1 << 1;
+    const ALT_GR: xkb::ModMask = 1 << 7;
+
+    fn keyboard(mods: xkb::ModMask, layout: xkb::LayoutIndex) -> EffectiveKeyboard {
+        EffectiveKeyboard { mods, layout }
+    }
+
     #[test]
     fn a_page_repeat_ends_when_modifiers_capslock_or_layout_change() {
-        let plain = (Modifiers::default(), Capslock::default());
-        let shifted = (
-            Modifiers {
-                shift: true,
-                ..Modifiers::default()
-            },
-            Capslock::default(),
-        );
-        let capslocked = (Modifiers::default(), Capslock { on: true });
-        assert!(!keyboard_state_changed(plain, plain, 0, 0));
-        assert!(keyboard_state_changed(plain, shifted, 0, 0));
-        assert!(keyboard_state_changed(plain, capslocked, 0, 0));
-        assert!(keyboard_state_changed(plain, plain, 0, 1));
+        let plain = keyboard(0, 0);
+        assert!(!keyboard_state_changed(plain, plain));
+        assert!(keyboard_state_changed(plain, keyboard(SHIFT, 0)));
+        assert!(keyboard_state_changed(plain, keyboard(CAPS_LOCK, 0)));
+        assert!(keyboard_state_changed(plain, keyboard(0, 1)));
         let (mut repeat, id, keycode) = page_repeat_of(21);
         repeat.stop_page_repeat();
         assert!(!repeat.page_repeat_is_current(id, keycode));
+    }
+
+    #[test]
+    fn releasing_altgr_ends_a_page_repeat_though_no_gpui_modifier_changes() {
+        let altgr_held = keyboard(ALT_GR, 0);
+        let altgr_released = keyboard(0, 0);
+        assert!(keyboard_state_changed(altgr_held, altgr_released));
+        assert!(keyboard_state_changed(
+            keyboard(SHIFT | ALT_GR, 0),
+            keyboard(SHIFT, 0)
+        ));
+    }
+
+    #[test]
+    fn a_new_keymap_ends_every_repeat_held_under_the_old_one() {
+        let (mut repeat, id, keycode) = page_repeat_of(21);
+        repeat.keymap_replaced();
+        assert!(!repeat.page_repeat_is_current(id, keycode));
+        let mut window_repeat = KeyRepeat {
+            characters_per_second: 25,
+            delay: Duration::from_millis(400),
+            current_id: 7,
+            current_keycode: Some(xkb::Keycode::from(21u32)),
+            page_repeat: false,
+        };
+        window_repeat.keymap_replaced();
+        assert_ne!(window_repeat.current_id, 7);
+        assert_eq!(window_repeat.current_keycode, None);
     }
 
     #[test]
