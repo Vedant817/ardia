@@ -1538,13 +1538,6 @@ impl WaylandConnection {
         flush_host(&host, &connection, &flush_retry);
     }
 
-    pub(crate) fn host_loop(&self) -> Option<Rc<dyn crate::linux::HostLoop>> {
-        self.0
-            .try_borrow()
-            .ok()
-            .and_then(|state| state.host.as_ref().map(|host| host.host.clone()))
-    }
-
     pub(crate) fn has_windows(&self) -> bool {
         !self.0.borrow().windows.is_empty()
     }
