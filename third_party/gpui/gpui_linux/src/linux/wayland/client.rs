@@ -538,12 +538,23 @@ pub(crate) fn claims_key(
     }
 }
 
-pub(crate) fn page_key_repeats(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepeatTarget {
+    Window,
+    Page,
+}
+
+fn repeat_continues(
+    target: RepeatTarget,
     same_press: bool,
     page_has_keyboard: bool,
     used_by_app: bool,
 ) -> bool {
-    same_press && page_has_keyboard && used_by_app
+    same_press
+        && match target {
+            RepeatTarget::Window => !page_has_keyboard,
+            RepeatTarget::Page => page_has_keyboard && used_by_app,
+        }
 }
 
 pub(crate) fn mapped_wayland_clients(maps: &str) -> Vec<String> {
@@ -727,52 +738,54 @@ pub(crate) struct KeyRepeat {
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
-    page_repeat: bool,
+    target: Option<RepeatTarget>,
 }
 
 impl KeyRepeat {
-    fn page_key_event(&mut self, pressed: bool, keycode: xkb::Keycode) -> u64 {
+    fn key_event(&mut self, pressed: bool, keycode: xkb::Keycode) -> u64 {
         if pressed || self.current_keycode == Some(keycode) {
-            self.current_id += 1;
-            self.current_keycode = None;
-            self.page_repeat = false;
+            self.end();
         }
         self.current_id
     }
 
-    fn start_page_repeat(&mut self, id: u64, keycode: xkb::Keycode) -> bool {
+    fn start(&mut self, id: u64, keycode: xkb::Keycode, target: RepeatTarget) -> bool {
         if self.current_id != id || self.characters_per_second == 0 {
             return false;
         }
         self.current_keycode = Some(keycode);
-        self.page_repeat = true;
+        self.target = Some(target);
         true
     }
 
-    fn page_repeat_is_current(&self, id: u64, keycode: xkb::Keycode) -> bool {
-        self.page_repeat && self.current_id == id && self.current_keycode == Some(keycode)
+    fn is_current(&self, id: u64, keycode: xkb::Keycode, target: RepeatTarget) -> bool {
+        self.target == Some(target)
+            && self.current_id == id
+            && self.current_keycode == Some(keycode)
     }
 
-    fn stop_page_repeat(&mut self) {
-        if self.page_repeat {
-            self.current_id += 1;
-            self.current_keycode = None;
-            self.page_repeat = false;
+    fn stop(&mut self) {
+        if self.target.is_some() {
+            self.end();
         }
     }
 
     fn keymap_replaced(&mut self) {
-        self.current_id += 1;
-        self.current_keycode = None;
-        self.page_repeat = false;
+        self.end();
     }
 
     fn set_rate(&mut self, characters_per_second: u32, delay: Duration) {
         self.characters_per_second = characters_per_second;
         self.delay = delay;
         if characters_per_second == 0 {
-            self.stop_page_repeat();
+            self.stop();
         }
+    }
+
+    fn end(&mut self) {
+        self.current_id += 1;
+        self.current_keycode = None;
+        self.target = None;
     }
 }
 
@@ -791,6 +804,46 @@ fn effective_keyboard(state: &xkb::State) -> EffectiveKeyboard {
 
 fn keyboard_state_changed(old: EffectiveKeyboard, new: EffectiveKeyboard) -> bool {
     old.mods != new.mods || old.layout != new.layout
+}
+
+fn update_keyboard_modifiers(
+    keymap_state: &mut xkb::State,
+    repeat: &mut KeyRepeat,
+    depressed: xkb::ModMask,
+    latched: xkb::ModMask,
+    locked: xkb::ModMask,
+    group: xkb::LayoutIndex,
+) {
+    let old_keyboard = effective_keyboard(keymap_state);
+    keymap_state.update_mask(depressed, latched, locked, 0, 0, group);
+    if keyboard_state_changed(old_keyboard, effective_keyboard(keymap_state)) {
+        repeat.stop();
+    }
+}
+
+fn schedule_repeat(
+    host: Option<Rc<dyn crate::linux::HostLoop>>,
+    loop_handle: &LoopHandle<'static, ()>,
+    delay: Duration,
+    interval: Duration,
+    mut tick: Box<dyn FnMut() -> bool>,
+) -> bool {
+    if let Some(host) = host {
+        post_repeating(host, delay, interval, tick);
+        return true;
+    }
+    loop_handle
+        .insert_source(
+            Timer::from_duration(delay),
+            move |event_timestamp, _metadata, _| {
+                if tick() {
+                    TimeoutAction::ToInstant(event_timestamp + interval)
+                } else {
+                    TimeoutAction::Drop
+                }
+            },
+        )
+        .is_ok()
 }
 
 fn post_repeating(
@@ -1041,72 +1094,72 @@ impl WaylandClientStatePtr {
         }
     }
 
-    fn repeat_page_key(&self, id: u64, keycode: xkb::Keycode, keystroke: Keystroke) {
+    fn start_key_repeat(
+        &self,
+        id: u64,
+        keycode: xkb::Keycode,
+        target: RepeatTarget,
+        keystroke: Keystroke,
+    ) {
         let Some(client) = self.0.upgrade() else {
             return;
         };
         let mut state = client.borrow_mut();
-        if !state.repeat.start_page_repeat(id, keycode) {
+        if !state.repeat.start(id, keycode, target) {
             return;
         }
         let interval = Duration::from_secs(1) / state.repeat.characters_per_second;
         let delay = state.repeat.delay;
+        let host = state.host.as_ref().map(|host| host.host.clone());
+        let loop_handle = state.loop_handle.clone();
+        drop(state);
         let held = KeyDownEvent {
             keystroke,
             is_held: true,
             prefer_character_input: false,
         };
-        if let Some(host) = state.host.as_ref().map(|host| host.host.clone()) {
-            drop(state);
-            let this = self.clone();
-            post_repeating(
-                host,
-                delay,
-                interval,
-                Box::new(move || this.repeat_page_key_once(id, keycode, &held)),
-            );
-            return;
-        }
         let this = self.clone();
-        let inserted = state.loop_handle.insert_source(
-            Timer::from_duration(delay),
-            move |event_timestamp, _metadata, _| {
-                if this.repeat_page_key_once(id, keycode, &held) {
-                    TimeoutAction::ToInstant(event_timestamp + interval)
-                } else {
-                    TimeoutAction::Drop
-                }
-            },
-        );
-        if inserted.is_err() {
-            state.repeat.stop_page_repeat();
+        let tick = Box::new(move || this.repeat_key_once(id, keycode, target, &held));
+        if !schedule_repeat(host, &loop_handle, delay, interval, tick)
+            && let Ok(mut state) = client.try_borrow_mut()
+        {
+            state.repeat.stop();
         }
     }
 
-    fn repeat_page_key_once(&self, id: u64, keycode: xkb::Keycode, held: &KeyDownEvent) -> bool {
+    fn repeat_key_once(
+        &self,
+        id: u64,
+        keycode: xkb::Keycode,
+        target: RepeatTarget,
+        held: &KeyDownEvent,
+    ) -> bool {
         let Some(client) = self.0.upgrade() else {
             return false;
         };
         let Ok(state) = client.try_borrow() else {
             return true;
         };
-        let same_press = state.repeat.page_repeat_is_current(id, keycode);
+        let same_press = state.repeat.is_current(id, keycode, target);
         let window = state.keyboard_focused_window.clone();
         drop(state);
         let Some(window) = window else {
             return false;
         };
-        let used = same_press
-            && window.native_keyboard()
-            && window.offer_key_before_native_view(held.clone());
+        if !repeat_continues(target, same_press, window.native_keyboard(), true) {
+            return false;
+        }
+        let used = match target {
+            RepeatTarget::Page => window.offer_key_before_native_view(held.clone()),
+            RepeatTarget::Window => {
+                window.handle_input(PlatformInput::KeyDown(held.clone()));
+                true
+            }
+        };
         let still_same_press = client
             .try_borrow()
-            .is_ok_and(|state| state.repeat.page_repeat_is_current(id, keycode));
-        page_key_repeats(
-            same_press && still_same_press,
-            window.native_keyboard(),
-            used,
-        )
+            .is_ok_and(|state| state.repeat.is_current(id, keycode, target));
+        repeat_continues(target, still_same_press, window.native_keyboard(), used)
     }
 
     fn keyboard_moved_in_batch(&self) -> bool {
@@ -1559,7 +1612,7 @@ impl WaylandConnection {
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
-                page_repeat: false,
+                target: None,
             },
             modifiers: Modifiers {
                 shift: false,
@@ -2624,18 +2677,26 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
+                let old_layout = state
+                    .keymap_state
+                    .as_ref()
+                    .unwrap()
+                    .serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
+                {
+                    let state = &mut *state;
+                    update_keyboard_modifiers(
+                        state.keymap_state.as_mut().unwrap(),
+                        &mut state.repeat,
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        group,
+                    );
+                }
                 let keymap_state = state.keymap_state.as_mut().unwrap();
-                let old_keyboard = effective_keyboard(keymap_state);
-                let old_layout =
-                    keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
-                keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                let new_keyboard = effective_keyboard(keymap_state);
                 state.modifiers = modifiers_from_xkb(keymap_state);
                 let keymap_state = state.keymap_state.as_mut().unwrap();
                 state.capslock = capslock_from_xkb(keymap_state);
-                if keyboard_state_changed(old_keyboard, new_keyboard) {
-                    state.repeat.stop_page_repeat();
-                }
 
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: state.modifiers,
@@ -2681,7 +2742,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     let pressed = key_state == wl_keyboard::KeyState::Pressed;
                     let keystroke = (pressed && !keysym.is_modifier_key())
                         .then(|| keystroke_from_xkb(keymap_state, state.modifiers, keycode));
-                    let repeat_id = state.repeat.page_key_event(pressed, keycode);
+                    let repeat_id = state.repeat.key_event(pressed, keycode);
                     drop(state);
                     if let Some(keystroke) = keystroke {
                         let event = KeyDownEvent {
@@ -2700,8 +2761,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         ) {
                             focused_window.claim_native_key(time, key);
                         }
-                        if page_key_repeats(true, focused_window.native_keyboard(), used) {
-                            this.repeat_page_key(repeat_id, keycode, keystroke);
+                        if repeat_continues(
+                            RepeatTarget::Page,
+                            true,
+                            focused_window.native_keyboard(),
+                            used,
+                        ) {
+                            this.start_key_repeat(
+                                repeat_id,
+                                keycode,
+                                RepeatTarget::Page,
+                                keystroke,
+                            );
                         }
                     }
                     return;
@@ -2757,49 +2828,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             prefer_character_input: false,
                         });
 
-                        state.repeat.current_id += 1;
-                        state.repeat.current_keycode = Some(keycode);
-                        state.repeat.page_repeat = false;
-
-                        let rate = state.repeat.characters_per_second;
-                        let repeat_interval = Duration::from_secs(1) / rate.max(1);
-                        let id = state.repeat.current_id;
-                        state
-                            .loop_handle
-                            .insert_source(Timer::from_duration(state.repeat.delay), {
-                                let input = PlatformInput::KeyDown(KeyDownEvent {
-                                    keystroke,
-                                    is_held: true,
-                                    prefer_character_input: false,
-                                });
-                                let this = this.clone();
-                                move |event_timestamp, _metadata, _| {
-                                    let Some(client) = this.0.upgrade() else {
-                                        return TimeoutAction::Drop;
-                                    };
-                                    let state = client.borrow();
-                                    let is_repeating = id == state.repeat.current_id
-                                        && state.repeat.current_keycode.is_some()
-                                        && state
-                                            .keyboard_focused_window
-                                            .as_ref()
-                                            .is_some_and(|window| !window.native_keyboard());
-
-                                    if !is_repeating || rate == 0 {
-                                        return TimeoutAction::Drop;
-                                    }
-
-                                    let focused_window =
-                                        state.keyboard_focused_window.as_ref().unwrap().clone();
-
-                                    drop(state);
-                                    focused_window.handle_input(input.clone());
-
-                                    // If the new scheduled time is in the past the event will repeat as soon as possible
-                                    TimeoutAction::ToInstant(event_timestamp + repeat_interval)
-                                }
-                            })
-                            .unwrap();
+                        let repeat_id = state.repeat.key_event(true, keycode);
 
                         drop(state);
                         if claims_key(
@@ -2813,15 +2842,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             focused_window.claim_native_key(time, key);
                         }
                         focused_window.handle_input(input);
+                        this.start_key_repeat(repeat_id, keycode, RepeatTarget::Window, keystroke);
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
                             keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
                         });
 
-                        if state.repeat.current_keycode == Some(keycode) {
-                            state.repeat.current_keycode = None;
-                        }
+                        state.repeat.key_event(false, keycode);
 
                         drop(state);
                         focused_window.handle_input(input);
@@ -3795,20 +3823,22 @@ mod tests {
 
     use super::*;
 
-    fn page_repeat_of(keycode: u32) -> (KeyRepeat, u64, xkb::Keycode) {
+    fn repeat_of(keycode: u32, target: RepeatTarget) -> (KeyRepeat, u64, xkb::Keycode) {
         let keycode = xkb::Keycode::from(keycode);
         let mut repeat = KeyRepeat {
             characters_per_second: 25,
             delay: Duration::from_millis(400),
             current_id: 0,
             current_keycode: None,
-            page_repeat: false,
+            target: None,
         };
-        let id = repeat.page_key_event(true, keycode);
-        assert!(repeat.start_page_repeat(id, keycode));
-        assert!(repeat.page_repeat_is_current(id, keycode));
+        let id = repeat.key_event(true, keycode);
+        assert!(repeat.start(id, keycode, target));
+        assert!(repeat.is_current(id, keycode, target));
         (repeat, id, keycode)
     }
+
+    const BOTH_TARGETS: [RepeatTarget; 2] = [RepeatTarget::Window, RepeatTarget::Page];
 
     #[derive(Default)]
     struct PostedTasks(RefCell<Vec<(Duration, Box<dyn FnOnce()>)>>);
@@ -3832,20 +3862,7 @@ mod tests {
         fn request_quit(&self) {}
     }
 
-    #[test]
-    fn an_attached_page_repeat_runs_on_host_tasks_until_its_press_ends() {
-        let host = Rc::new(PostedTasks::default());
-        let ticks = Rc::new(Cell::new(0));
-        let counted = ticks.clone();
-        post_repeating(
-            host.clone(),
-            Duration::from_millis(400),
-            Duration::from_millis(40),
-            Box::new(move || {
-                counted.set(counted.get() + 1);
-                counted.get() < 3
-            }),
-        );
+    fn run_posted(host: &PostedTasks) -> Vec<Duration> {
         let mut delays = Vec::new();
         loop {
             let next = host.0.borrow_mut().pop();
@@ -3855,8 +3872,29 @@ mod tests {
             delays.push(delay);
             task();
         }
+        delays
+    }
+
+    fn counting_tick(ticks: &Rc<Cell<u32>>, stop_after: u32) -> Box<dyn FnMut() -> bool> {
+        let ticks = ticks.clone();
+        Box::new(move || {
+            ticks.set(ticks.get() + 1);
+            ticks.get() < stop_after
+        })
+    }
+
+    #[test]
+    fn an_attached_page_repeat_runs_on_host_tasks_until_its_press_ends() {
+        let host = Rc::new(PostedTasks::default());
+        let ticks = Rc::new(Cell::new(0));
+        post_repeating(
+            host.clone(),
+            Duration::from_millis(400),
+            Duration::from_millis(40),
+            counting_tick(&ticks, 3),
+        );
         assert_eq!(
-            delays,
+            run_posted(&host),
             [
                 Duration::from_millis(400),
                 Duration::from_millis(40),
@@ -3866,101 +3904,179 @@ mod tests {
         assert_eq!(ticks.get(), 3);
     }
 
+    #[test]
+    fn an_attached_browser_control_key_repeat_runs_on_host_tasks_not_calloop_timers() {
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let host = Rc::new(PostedTasks::default());
+        let ticks = Rc::new(Cell::new(0));
+        assert!(schedule_repeat(
+            Some(host.clone()),
+            &event_loop.handle(),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            counting_tick(&ticks, 3),
+        ));
+        for _ in 0..5 {
+            event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut ())
+                .unwrap();
+        }
+        assert_eq!(ticks.get(), 0);
+        assert_eq!(
+            run_posted(&host),
+            [
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_millis(1)
+            ]
+        );
+        assert_eq!(ticks.get(), 3);
+    }
+
+    #[test]
+    fn a_standalone_key_repeat_runs_on_calloop_timers() {
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let ticks = Rc::new(Cell::new(0));
+        assert!(schedule_repeat(
+            None,
+            &event_loop.handle(),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            counting_tick(&ticks, 3),
+        ));
+        for _ in 0..200 {
+            if ticks.get() >= 3 {
+                break;
+            }
+            event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut ())
+                .unwrap();
+        }
+        assert_eq!(ticks.get(), 3);
+    }
+
     const SHIFT: xkb::ModMask = 1 << 0;
     const CAPS_LOCK: xkb::ModMask = 1 << 1;
-    const ALT_GR: xkb::ModMask = 1 << 7;
 
     fn keyboard(mods: xkb::ModMask, layout: xkb::LayoutIndex) -> EffectiveKeyboard {
         EffectiveKeyboard { mods, layout }
     }
 
     #[test]
-    fn a_page_repeat_ends_when_modifiers_capslock_or_layout_change() {
+    fn a_key_repeat_ends_when_modifiers_capslock_or_layout_change() {
         let plain = keyboard(0, 0);
         assert!(!keyboard_state_changed(plain, plain));
         assert!(keyboard_state_changed(plain, keyboard(SHIFT, 0)));
         assert!(keyboard_state_changed(plain, keyboard(CAPS_LOCK, 0)));
         assert!(keyboard_state_changed(plain, keyboard(0, 1)));
-        let (mut repeat, id, keycode) = page_repeat_of(21);
-        repeat.stop_page_repeat();
-        assert!(!repeat.page_repeat_is_current(id, keycode));
+        for target in BOTH_TARGETS {
+            let (mut repeat, id, keycode) = repeat_of(21, target);
+            repeat.stop();
+            assert!(!repeat.is_current(id, keycode, target));
+        }
     }
 
     #[test]
-    fn releasing_altgr_ends_a_page_repeat_though_no_gpui_modifier_changes() {
-        let altgr_held = keyboard(ALT_GR, 0);
-        let altgr_released = keyboard(0, 0);
-        assert!(keyboard_state_changed(altgr_held, altgr_released));
-        assert!(keyboard_state_changed(
-            keyboard(SHIFT | ALT_GR, 0),
-            keyboard(SHIFT, 0)
-        ));
+    fn releasing_a_real_xkb_mod5_ends_an_active_repeat_though_gpui_modifiers_stay_the_same() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            "us",
+            "",
+            None,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("test keymap should compile");
+        let mod5_index = keymap.mod_get_index("Mod5");
+        assert_ne!(mod5_index, xkb::MOD_INVALID);
+        let mod5: xkb::ModMask = 1 << mod5_index;
+        for target in BOTH_TARGETS {
+            let mut keymap_state = xkb::State::new(&keymap);
+            let mut repeat = KeyRepeat {
+                characters_per_second: 25,
+                delay: Duration::from_millis(400),
+                current_id: 0,
+                current_keycode: None,
+                target: None,
+            };
+            update_keyboard_modifiers(&mut keymap_state, &mut repeat, mod5, 0, 0, 0);
+            let gpui_while_held = modifiers_from_xkb(&keymap_state);
+            let keycode = xkb::Keycode::from(24u32);
+            let id = repeat.key_event(true, keycode);
+            assert!(repeat.start(id, keycode, target));
+            update_keyboard_modifiers(&mut keymap_state, &mut repeat, 0, 0, 0, 0);
+            assert_eq!(modifiers_from_xkb(&keymap_state), gpui_while_held);
+            assert!(!repeat.is_current(id, keycode, target));
+        }
     }
 
     #[test]
     fn a_new_keymap_ends_every_repeat_held_under_the_old_one() {
-        let (mut repeat, id, keycode) = page_repeat_of(21);
-        repeat.keymap_replaced();
-        assert!(!repeat.page_repeat_is_current(id, keycode));
-        let mut window_repeat = KeyRepeat {
-            characters_per_second: 25,
-            delay: Duration::from_millis(400),
-            current_id: 7,
-            current_keycode: Some(xkb::Keycode::from(21u32)),
-            page_repeat: false,
-        };
-        window_repeat.keymap_replaced();
-        assert_ne!(window_repeat.current_id, 7);
-        assert_eq!(window_repeat.current_keycode, None);
+        for target in BOTH_TARGETS {
+            let (mut repeat, id, keycode) = repeat_of(21, target);
+            repeat.keymap_replaced();
+            assert!(!repeat.is_current(id, keycode, target));
+            assert_eq!(repeat.current_keycode, None);
+        }
     }
 
     #[test]
-    fn releasing_another_key_keeps_a_page_repeat_but_its_own_release_or_a_press_ends_it() {
-        let (mut repeat, id, keycode) = page_repeat_of(21);
+    fn releasing_another_key_keeps_a_repeat_but_its_own_release_or_a_press_ends_it() {
         let other_key = xkb::Keycode::from(38u32);
-        repeat.page_key_event(false, other_key);
-        assert!(repeat.page_repeat_is_current(id, keycode));
-        repeat.page_key_event(false, keycode);
-        assert!(!repeat.page_repeat_is_current(id, keycode));
-        let (mut repeat, id, keycode) = page_repeat_of(21);
-        repeat.page_key_event(true, other_key);
-        assert!(!repeat.page_repeat_is_current(id, keycode));
+        for target in BOTH_TARGETS {
+            let (mut repeat, id, keycode) = repeat_of(21, target);
+            repeat.key_event(false, other_key);
+            assert!(repeat.is_current(id, keycode, target));
+            repeat.key_event(false, keycode);
+            assert!(!repeat.is_current(id, keycode, target));
+            let (mut repeat, id, keycode) = repeat_of(21, target);
+            repeat.key_event(true, other_key);
+            assert!(!repeat.is_current(id, keycode, target));
+        }
     }
 
     #[test]
-    fn a_repeat_rate_of_zero_ends_a_page_repeat_and_starts_none() {
-        let (mut repeat, id, keycode) = page_repeat_of(21);
-        repeat.set_rate(0, Duration::from_millis(400));
-        assert!(!repeat.page_repeat_is_current(id, keycode));
-        let next = repeat.page_key_event(true, keycode);
-        assert!(!repeat.start_page_repeat(next, keycode));
+    fn a_repeat_rate_of_zero_ends_a_repeat_and_starts_none() {
+        for target in BOTH_TARGETS {
+            let (mut repeat, id, keycode) = repeat_of(21, target);
+            repeat.set_rate(0, Duration::from_millis(400));
+            assert!(!repeat.is_current(id, keycode, target));
+            let next = repeat.key_event(true, keycode);
+            assert!(!repeat.start(next, keycode, target));
+        }
     }
 
     #[test]
-    fn stopping_a_page_repeat_leaves_the_windows_own_repeat_alone() {
+    fn stopping_with_no_repeat_running_leaves_the_repeat_id_alone() {
         let mut repeat = KeyRepeat {
             characters_per_second: 25,
             delay: Duration::from_millis(400),
             current_id: 7,
-            current_keycode: Some(xkb::Keycode::from(21u32)),
-            page_repeat: false,
+            current_keycode: None,
+            target: None,
         };
-        repeat.stop_page_repeat();
+        repeat.stop();
         repeat.set_rate(0, Duration::from_millis(400));
         assert_eq!(repeat.current_id, 7);
-        assert_eq!(repeat.current_keycode, Some(xkb::Keycode::from(21u32)));
     }
 
     #[test]
     fn a_shortcut_the_app_uses_over_a_page_repeats_until_released_refocused_or_left() {
-        let held_zoom = page_key_repeats(true, true, true);
-        let after_release_or_another_key = page_key_repeats(false, true, true);
-        let after_the_chrome_takes_the_keyboard = page_key_repeats(true, false, true);
-        let once_the_app_leaves_it_to_the_page = page_key_repeats(true, true, false);
-        assert!(held_zoom);
-        assert!(!after_release_or_another_key);
-        assert!(!after_the_chrome_takes_the_keyboard);
-        assert!(!once_the_app_leaves_it_to_the_page);
+        let page = RepeatTarget::Page;
+        assert!(repeat_continues(page, true, true, true));
+        assert!(!repeat_continues(page, false, true, true));
+        assert!(!repeat_continues(page, true, false, true));
+        assert!(!repeat_continues(page, true, true, false));
+    }
+
+    #[test]
+    fn a_browser_control_key_repeats_until_released_or_a_page_takes_the_keyboard() {
+        let window = RepeatTarget::Window;
+        assert!(repeat_continues(window, true, false, true));
+        assert!(!repeat_continues(window, false, false, true));
+        assert!(!repeat_continues(window, true, true, true));
     }
 
     #[test]
