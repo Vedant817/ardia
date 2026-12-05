@@ -869,6 +869,28 @@ fn schedule_repeat(
         .is_ok()
 }
 
+fn schedule_once(
+    host: Option<Rc<dyn crate::linux::HostLoop>>,
+    loop_handle: &LoopHandle<'static, ()>,
+    delay: Duration,
+    fire: Box<dyn FnOnce(Instant)>,
+) -> bool {
+    if let Some(host) = host {
+        let deadline = Instant::now() + delay;
+        host.post_task(delay, Box::new(move || fire(deadline)));
+        return true;
+    }
+    let mut fire = Some(fire);
+    loop_handle
+        .insert_source(Timer::from_duration(delay), move |deadline, _, _| {
+            if let Some(fire) = fire.take() {
+                fire(deadline);
+            }
+            TimeoutAction::Drop
+        })
+        .is_ok()
+}
+
 fn post_repeating(
     host: Rc<dyn crate::linux::HostLoop>,
     delay: Duration,
@@ -975,22 +997,22 @@ impl WaylandClientStatePtr {
     pub fn schedule_frame_retry(&self, surface_id: &ObjectId) {
         let client = self.get_client();
         let state = client.borrow();
+        let host = state.host.as_ref().map(|host| host.host.clone());
+        let loop_handle = state.loop_handle.clone();
+        drop(state);
         let surface_id = surface_id.clone();
         let this = self.clone();
-        if let Err(err) = state.loop_handle.insert_source(
-            Timer::from_duration(FRAME_RETRY_INTERVAL),
-            move |deadline, _, _| {
-                let Some(client) = this.0.upgrade() else {
-                    return TimeoutAction::Drop;
-                };
-                let window = get_window(&mut client.borrow_mut(), &surface_id);
-                if let Some(window) = window {
-                    window.retry_timer_fired(deadline);
-                }
-                TimeoutAction::Drop
-            },
-        ) {
-            log::error!("Failed to schedule frame retry: {err}");
+        let fire = Box::new(move |deadline: Instant| {
+            let Some(client) = this.0.upgrade() else {
+                return;
+            };
+            let window = get_window(&mut client.borrow_mut(), &surface_id);
+            if let Some(window) = window {
+                window.retry_timer_fired(deadline);
+            }
+        });
+        if !schedule_once(host, &loop_handle, FRAME_RETRY_INTERVAL, fire) {
+            log::error!("Failed to schedule frame retry");
         }
     }
 
@@ -3961,6 +3983,49 @@ mod tests {
             ]
         );
         assert_eq!(ticks.get(), 3);
+    }
+
+    #[test]
+    fn an_attached_frame_retry_runs_on_a_host_task_not_a_calloop_timer() {
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let host = Rc::new(PostedTasks::default());
+        let fired = Rc::new(Cell::new(None));
+        let seen = fired.clone();
+        let before = Instant::now();
+        assert!(schedule_once(
+            Some(host.clone()),
+            &event_loop.handle(),
+            Duration::from_millis(1),
+            Box::new(move |deadline| seen.set(Some(deadline))),
+        ));
+        for _ in 0..5 {
+            event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut ())
+                .unwrap();
+        }
+        assert_eq!(fired.get(), None);
+        assert_eq!(run_posted(&host), [Duration::from_millis(1)]);
+        let deadline = fired.get().expect("the retry ran on the host task");
+        assert!(deadline >= before + Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_standalone_frame_retry_runs_once_on_a_calloop_timer() {
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let fired = Rc::new(Cell::new(0));
+        let seen = fired.clone();
+        assert!(schedule_once(
+            None,
+            &event_loop.handle(),
+            Duration::from_millis(1),
+            Box::new(move |_| seen.set(seen.get() + 1)),
+        ));
+        for _ in 0..40 {
+            event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut ())
+                .unwrap();
+        }
+        assert_eq!(fired.get(), 1);
     }
 
     #[test]
