@@ -912,6 +912,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     page_watch_.reset();
     page_notices_.Clear();
     app_attached_pages_.clear();
+    wanted_keyboard_pages_.Clear();
     ac_engine_set_event_sink(nullptr, nullptr);
     event_sink_ = nullptr;
     event_sink_context_ = nullptr;
@@ -971,8 +972,10 @@ class LinuxAppHost : public BrowserCollectionObserver,
       return;
     }
     if (gone) {
-      app_attached_pages_.erase(
-          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(page_surface)));
+      const uint64_t page =
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(page_surface));
+      app_attached_pages_.erase(page);
+      wanted_keyboard_pages_.ForgetPage(page);
     }
     page_notices_.Push(
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(page_surface)), gone);
@@ -1140,6 +1143,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       hosted.placement.reset();
       hosted.placement_window = 0;
     }
+    wanted_keyboard_pages_.ForgetWindow(window_handle);
     ForgetWaylandHost(window_handle);
     attached_windows_.Detach(window_handle);
   }
@@ -2103,6 +2107,11 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
     if (IsRunningOnWayland()) {
       ApplyPlacement(browser, hosted, parent);
+      if (wanted_keyboard_pages_.Wants(
+              parent, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                          WaylandPageSurfaceOf(browser))))) {
+        SetWaylandPageKeyboard(browser, true);
+      }
     }
     hosted.shown = key;
     performance_manager::PageLiveStateDecorator::SetIsActiveTab(contents, true);
@@ -2182,21 +2191,18 @@ class LinuxAppHost : public BrowserCollectionObserver,
     const std::optional<uint64_t> view =
         ParseDecimalUint64(StringArg(args, "view"));
     if (view && *view != 0) {
-      Browser* target = nullptr;
-      for (const auto& [browser, hosted] : hosted_) {
-        const uint64_t surface = static_cast<uint64_t>(
-            reinterpret_cast<uintptr_t>(WaylandPageSurfaceOf(browser)));
-        if (surface == *view && hosted.parent == window_handle) {
-          target = browser;
-          break;
-        }
-      }
+      Browser* target = HostedBrowserWithSurface(*view);
       if (!target) {
+        wanted_keyboard_pages_.Want(window_handle, 0);
         return false;
       }
-      SetWaylandPageKeyboard(target, true);
+      wanted_keyboard_pages_.Want(window_handle, *view);
+      if (hosted_.at(target).parent == window_handle) {
+        SetWaylandPageKeyboard(target, true);
+      }
       return true;
     }
+    wanted_keyboard_pages_.Want(window_handle, 0);
     for (auto& [browser, hosted] : hosted_) {
       if (hosted.parent == window_handle) {
         ++hosted.focus_generation;
@@ -3204,6 +3210,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     uint64_t generation = 0;
   };
   std::map<uint64_t, AppAttachment> app_attached_pages_;
+  linux_app::WantedKeyboardPages wanted_keyboard_pages_;
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
       browser_observation_{this};
   base::WeakPtrFactory<LinuxAppHost> weak_factory_{this};

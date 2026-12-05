@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -42,6 +43,40 @@ class ClaimedKeys {
 
  private:
   std::deque<std::pair<uint32_t, uint32_t>> claims_;
+};
+
+class WantedKeyboardPages {
+ public:
+  void Want(uint64_t window, uint64_t page) {
+    if (window == 0) {
+      return;
+    }
+    if (page == 0) {
+      wanted_.erase(window);
+      return;
+    }
+    wanted_[window] = page;
+  }
+
+  bool Wants(uint64_t window, uint64_t page) const {
+    const auto found = wanted_.find(window);
+    return window != 0 && page != 0 && found != wanted_.end() &&
+           found->second == page;
+  }
+
+  void ForgetWindow(uint64_t window) { wanted_.erase(window); }
+
+  void ForgetPage(uint64_t page) {
+    std::erase_if(wanted_,
+                  [page](const std::pair<const uint64_t, uint64_t>& wanted) {
+                    return wanted.second == page;
+                  });
+  }
+
+  void Clear() { wanted_.clear(); }
+
+ private:
+  std::map<uint64_t, uint64_t> wanted_;
 };
 
 struct PageNotice {

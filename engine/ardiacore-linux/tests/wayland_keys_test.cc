@@ -11,6 +11,7 @@ using ardiacore::linux_app::PagePlacement;
 using ardiacore::linux_app::PlacementClips;
 using ardiacore::linux_app::PopupAnchorOffset;
 using ardiacore::linux_app::ValidPagePlacement;
+using ardiacore::linux_app::WantedKeyboardPages;
 
 void TestClaimedKeysAreTakenOnce() {
   ClaimedKeys keys;
@@ -126,6 +127,32 @@ void TestPopupsAnchorOnTheFullFrameOfAPageClippedAtTheLeftAndTop() {
   assert(PopupAnchorOffset(*clipped) != std::make_pair(visible_x, visible_y));
 }
 
+void TestANewPageGetsTheKeyboardItWasPromisedOnceShown() {
+  WantedKeyboardPages wanted;
+  const uint64_t window = 7;
+  const uint64_t other_window = 8;
+  const uint64_t new_page = 0x1000;
+  const uint64_t split_sibling = 0x2000;
+  wanted.Want(window, new_page);
+  assert(wanted.Wants(window, new_page));
+  assert(!wanted.Wants(window, split_sibling));
+  assert(!wanted.Wants(other_window, new_page));
+  wanted.Want(window, split_sibling);
+  assert(!wanted.Wants(window, new_page));
+  assert(wanted.Wants(window, split_sibling));
+  wanted.Want(window, 0);
+  assert(!wanted.Wants(window, split_sibling));
+  wanted.Want(window, new_page);
+  wanted.Want(other_window, split_sibling);
+  wanted.ForgetPage(new_page);
+  assert(!wanted.Wants(window, new_page));
+  assert(wanted.Wants(other_window, split_sibling));
+  wanted.ForgetWindow(other_window);
+  assert(!wanted.Wants(other_window, split_sibling));
+  wanted.Want(0, new_page);
+  assert(!wanted.Wants(0, new_page));
+}
+
 int main() {
   TestClaimedKeysAreTakenOnce();
   TestLiveClaimsAreNeverEvictedByCount();
@@ -134,6 +161,7 @@ int main() {
   TestPageNoticesKeepOrderAndDropRepeatedFocus();
   TestPlacementsClampTheClipIntoTheFrame();
   TestPopupsAnchorOnTheFullFrameOfAPageClippedAtTheLeftAndTop();
+  TestANewPageGetsTheKeyboardItWasPromisedOnceShown();
   std::puts("ok");
   return 0;
 }

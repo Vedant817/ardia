@@ -41498,10 +41498,10 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..a783db15fa37f5b8311f4f06e5435de7
          assert!(wl_seat_version(4).is_err());
 diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/native_views.rs b/third_party/gpui/gpui_linux/src/linux/wayland/native_views.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c0934997ada0ec8be00ad336917f6a7b3ce9fd0
+index 0000000000000000000000000000000000000000..17540de4e7cc6a1fb8e4099158a541ec438ff6af
 --- /dev/null
 +++ b/third_party/gpui/gpui_linux/src/linux/wayland/native_views.rs
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,636 @@
 +use std::{
 +    any::Any,
 +    cell::{Cell, RefCell},
@@ -41998,7 +41998,8 @@ index 0000000000000000000000000000000000000000..3c0934997ada0ec8be00ad336917f6a7
 +    }
 +
 +    pub(crate) fn notify_focused(&self, id: NativeViewId) {
-+        if self.focused.get() == Some(id) {
++        if focus_notice(self.focused.get(), id) == FocusNotice::AskEngineAgain {
++            self.set_focused(Some(id));
 +            return;
 +        }
 +        let Some(mut callback) = self.focused_callback.take() else {
@@ -42011,9 +42012,38 @@ index 0000000000000000000000000000000000000000..3c0934997ada0ec8be00ad336917f6a7
 +    }
 +}
 +
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum FocusNotice {
++    AskEngineAgain,
++    MoveFocus,
++}
++
++fn focus_notice(focused: Option<NativeViewId>, noticed: NativeViewId) -> FocusNotice {
++    if focused == Some(noticed) {
++        FocusNotice::AskEngineAgain
++    } else {
++        FocusNotice::MoveFocus
++    }
++}
++
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn a_focus_notice_for_the_focused_page_asks_the_engine_for_the_keyboard_again() {
++        let new_page = NativeViewId::for_test(1);
++        let split_sibling = NativeViewId::for_test(2);
++        assert_eq!(
++            focus_notice(Some(new_page), new_page),
++            FocusNotice::AskEngineAgain
++        );
++        assert_eq!(
++            focus_notice(Some(new_page), split_sibling),
++            FocusNotice::MoveFocus
++        );
++        assert_eq!(focus_notice(None, new_page), FocusNotice::MoveFocus);
++    }
 +
 +    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
 +        Bounds {

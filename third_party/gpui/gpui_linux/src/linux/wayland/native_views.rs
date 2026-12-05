@@ -494,7 +494,8 @@ impl WaylandNativeViews {
     }
 
     pub(crate) fn notify_focused(&self, id: NativeViewId) {
-        if self.focused.get() == Some(id) {
+        if focus_notice(self.focused.get(), id) == FocusNotice::AskEngineAgain {
+            self.set_focused(Some(id));
             return;
         }
         let Some(mut callback) = self.focused_callback.take() else {
@@ -507,9 +508,38 @@ impl WaylandNativeViews {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusNotice {
+    AskEngineAgain,
+    MoveFocus,
+}
+
+fn focus_notice(focused: Option<NativeViewId>, noticed: NativeViewId) -> FocusNotice {
+    if focused == Some(noticed) {
+        FocusNotice::AskEngineAgain
+    } else {
+        FocusNotice::MoveFocus
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_focus_notice_for_the_focused_page_asks_the_engine_for_the_keyboard_again() {
+        let new_page = NativeViewId::for_test(1);
+        let split_sibling = NativeViewId::for_test(2);
+        assert_eq!(
+            focus_notice(Some(new_page), new_page),
+            FocusNotice::AskEngineAgain
+        );
+        assert_eq!(
+            focus_notice(Some(new_page), split_sibling),
+            FocusNotice::MoveFocus
+        );
+        assert_eq!(focus_notice(None, new_page), FocusNotice::MoveFocus);
+    }
 
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds {

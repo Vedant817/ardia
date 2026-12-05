@@ -138,5 +138,25 @@ class WaylandHostTests(unittest.TestCase):
         self.assertLess(show.index('AppAttachedPage'), show.index('PlacePage('))
 
 
+    def test_a_page_focused_before_its_first_show_gets_the_keyboard_once_shown(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        keyboard = host[host.index('bool SetNativeKeyboard('):]
+        keyboard = keyboard[:keyboard.index('\n  }\n')]
+        self.assertIn('wanted_keyboard_pages_.Want(window_handle, *view)', keyboard)
+        self.assertIn('wanted_keyboard_pages_.Want(window_handle, 0)', keyboard)
+        self.assertLess(keyboard.index('if (!target)'),
+                        keyboard.index('wanted_keyboard_pages_.Want(window_handle, *view)'))
+        self.assertLess(keyboard.index('wanted_keyboard_pages_.Want(window_handle, *view)'),
+                        keyboard.index('SetWaylandPageKeyboard(target, true)'))
+        show = host[host.index('base::DictValue ShowTab('):]
+        show = show[:show.index('\n  }\n')]
+        self.assertIn('wanted_keyboard_pages_.Wants(', show)
+        self.assertLess(show.index('ApplyPlacement(browser, hosted, parent)'),
+                        show.index('wanted_keyboard_pages_.Wants('))
+        self.assertLess(show.index('hosted.parent = parent'),
+                        show.index('wanted_keyboard_pages_.Wants('))
+        self.assertIn('wanted_keyboard_pages_.ForgetPage(page)', host)
+        self.assertIn('wanted_keyboard_pages_.ForgetWindow(window_handle)', host)
+
 if __name__ == '__main__':
     unittest.main()
