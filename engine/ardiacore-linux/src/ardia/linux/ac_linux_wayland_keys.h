@@ -85,13 +85,20 @@ enum class KeyboardRequest {
   kReleaseEveryPage,
 };
 
-inline KeyboardRequest PlanKeyboardRequest(bool page_known,
-                                           bool page_attached_here) {
-  if (!page_known) {
+struct KeyboardPageState {
+  bool known = false;
+  bool parented_here = false;
+  bool shown = false;
+  bool attached_here = false;
+};
+
+inline KeyboardRequest PlanKeyboardRequest(const KeyboardPageState& page) {
+  if (!page.known) {
     return KeyboardRequest::kReleaseEveryPage;
   }
-  return page_attached_here ? KeyboardRequest::kGivePageTheKeyboard
-                            : KeyboardRequest::kReleaseOtherPagesUntilShown;
+  return page.parented_here && page.shown && page.attached_here
+             ? KeyboardRequest::kGivePageTheKeyboard
+             : KeyboardRequest::kReleaseOtherPagesUntilShown;
 }
 
 struct PageNotice {

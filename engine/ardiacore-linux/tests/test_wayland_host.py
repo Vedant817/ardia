@@ -165,6 +165,9 @@ class WaylandHostTests(unittest.TestCase):
         pending = pending[:pending.index('return true;')]
         self.assertIn('ReleasePageKeyboards(window_handle, target)', pending)
         self.assertIn('ReleasePageKeyboards(window_handle, nullptr)', keyboard)
+        self.assertIn('state.shown = !hosted.shown.empty()', keyboard)
+        self.assertIn('state.attached_here = WaylandPageAttachedTo(target, window_handle)', keyboard)
+        self.assertIn('PlanKeyboardRequest(state)', keyboard)
         release = host[host.index('void ReleasePageKeyboards('):]
         release = release[:release.index('\n  }\n')]
         self.assertIn('browser != keep && hosted.parent == window_handle', release)

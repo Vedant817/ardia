@@ -4,6 +4,7 @@
 #include "ardia/linux/ac_linux_wayland_keys.h"
 
 using ardiacore::linux_app::ClaimedKeys;
+using ardiacore::linux_app::KeyboardPageState;
 using ardiacore::linux_app::KeyboardRequest;
 using ardiacore::linux_app::PageNotice;
 using ardiacore::linux_app::PageNoticeJson;
@@ -161,11 +162,18 @@ void TestFocusMovingToAPendingPageTakesTheKeyboardFromTheShownOne() {
   const uint64_t shown_page = 0x1000;
   const uint64_t pending_page = 0x2000;
   const uint64_t later_page = 0x3000;
+  const KeyboardPageState shown{true, true, true, true};
+  const KeyboardPageState created_but_not_yet_shown{true, true, false, false};
+  const KeyboardPageState shown_in_another_window{true, false, true, false};
+  const KeyboardPageState hidden_but_still_attached{true, true, false, true};
   wanted.Want(window, shown_page);
-  assert(PlanKeyboardRequest(true, true) ==
-         KeyboardRequest::kGivePageTheKeyboard);
+  assert(PlanKeyboardRequest(shown) == KeyboardRequest::kGivePageTheKeyboard);
   wanted.Want(window, pending_page);
-  assert(PlanKeyboardRequest(true, false) ==
+  assert(PlanKeyboardRequest(created_but_not_yet_shown) ==
+         KeyboardRequest::kReleaseOtherPagesUntilShown);
+  assert(PlanKeyboardRequest(shown_in_another_window) ==
+         KeyboardRequest::kReleaseOtherPagesUntilShown);
+  assert(PlanKeyboardRequest(hidden_but_still_attached) ==
          KeyboardRequest::kReleaseOtherPagesUntilShown);
   assert(!wanted.Wants(window, shown_page));
   assert(wanted.Wants(window, pending_page));
@@ -174,7 +182,7 @@ void TestFocusMovingToAPendingPageTakesTheKeyboardFromTheShownOne() {
   wanted.Want(window, pending_page);
   assert(wanted.Wants(window, pending_page));
   wanted.Want(window, 0);
-  assert(PlanKeyboardRequest(false, false) ==
+  assert(PlanKeyboardRequest(KeyboardPageState{}) ==
          KeyboardRequest::kReleaseEveryPage);
   assert(!wanted.Wants(window, pending_page));
 }

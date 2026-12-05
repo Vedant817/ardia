@@ -167,6 +167,7 @@ using linux_app::HideX11PageWindow;
 using linux_app::InstallWaylandHooks;
 using linux_app::IsRunningOnWayland;
 using linux_app::IsRunningOnX11;
+using linux_app::KeyboardPageState;
 using linux_app::KeyboardRequest;
 using linux_app::LinuxDisplayInfo;
 using linux_app::LinuxFdWatchRegistry;
@@ -2194,9 +2195,15 @@ class LinuxAppHost : public BrowserCollectionObserver,
         ParseDecimalUint64(StringArg(args, "view")).value_or(0);
     Browser* target = page != 0 ? HostedBrowserWithSurface(page) : nullptr;
     wanted_keyboard_pages_.Want(window_handle, target ? page : 0);
-    const KeyboardRequest request = PlanKeyboardRequest(
-        target != nullptr,
-        target && hosted_.at(target).parent == window_handle);
+    KeyboardPageState state;
+    if (target) {
+      const HostedBrowser& hosted = hosted_.at(target);
+      state.known = true;
+      state.parented_here = hosted.parent == window_handle;
+      state.shown = !hosted.shown.empty();
+      state.attached_here = WaylandPageAttachedTo(target, window_handle);
+    }
+    const KeyboardRequest request = PlanKeyboardRequest(state);
     if (request == KeyboardRequest::kGivePageTheKeyboard) {
       SetWaylandPageKeyboard(target, true);
       return true;
