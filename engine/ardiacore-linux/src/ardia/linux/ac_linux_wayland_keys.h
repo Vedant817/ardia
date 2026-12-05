@@ -79,6 +79,21 @@ class WantedKeyboardPages {
   std::map<uint64_t, uint64_t> wanted_;
 };
 
+enum class KeyboardRequest {
+  kGivePageTheKeyboard,
+  kReleaseOtherPagesUntilShown,
+  kReleaseEveryPage,
+};
+
+inline KeyboardRequest PlanKeyboardRequest(bool page_known,
+                                           bool page_attached_here) {
+  if (!page_known) {
+    return KeyboardRequest::kReleaseEveryPage;
+  }
+  return page_attached_here ? KeyboardRequest::kGivePageTheKeyboard
+                            : KeyboardRequest::kReleaseOtherPagesUntilShown;
+}
+
 struct PageNotice {
   uint64_t page = 0;
   bool gone = false;

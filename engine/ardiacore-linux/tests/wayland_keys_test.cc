@@ -4,10 +4,12 @@
 #include "ardia/linux/ac_linux_wayland_keys.h"
 
 using ardiacore::linux_app::ClaimedKeys;
+using ardiacore::linux_app::KeyboardRequest;
 using ardiacore::linux_app::PageNotice;
 using ardiacore::linux_app::PageNoticeJson;
 using ardiacore::linux_app::PageNotices;
 using ardiacore::linux_app::PagePlacement;
+using ardiacore::linux_app::PlanKeyboardRequest;
 using ardiacore::linux_app::PlacementClips;
 using ardiacore::linux_app::PopupAnchorOffset;
 using ardiacore::linux_app::ValidPagePlacement;
@@ -153,6 +155,30 @@ void TestANewPageGetsTheKeyboardItWasPromisedOnceShown() {
   assert(!wanted.Wants(0, new_page));
 }
 
+void TestFocusMovingToAPendingPageTakesTheKeyboardFromTheShownOne() {
+  WantedKeyboardPages wanted;
+  const uint64_t window = 7;
+  const uint64_t shown_page = 0x1000;
+  const uint64_t pending_page = 0x2000;
+  const uint64_t later_page = 0x3000;
+  wanted.Want(window, shown_page);
+  assert(PlanKeyboardRequest(true, true) ==
+         KeyboardRequest::kGivePageTheKeyboard);
+  wanted.Want(window, pending_page);
+  assert(PlanKeyboardRequest(true, false) ==
+         KeyboardRequest::kReleaseOtherPagesUntilShown);
+  assert(!wanted.Wants(window, shown_page));
+  assert(wanted.Wants(window, pending_page));
+  wanted.Want(window, later_page);
+  assert(!wanted.Wants(window, pending_page));
+  wanted.Want(window, pending_page);
+  assert(wanted.Wants(window, pending_page));
+  wanted.Want(window, 0);
+  assert(PlanKeyboardRequest(false, false) ==
+         KeyboardRequest::kReleaseEveryPage);
+  assert(!wanted.Wants(window, pending_page));
+}
+
 int main() {
   TestClaimedKeysAreTakenOnce();
   TestLiveClaimsAreNeverEvictedByCount();
@@ -162,6 +188,7 @@ int main() {
   TestPlacementsClampTheClipIntoTheFrame();
   TestPopupsAnchorOnTheFullFrameOfAPageClippedAtTheLeftAndTop();
   TestANewPageGetsTheKeyboardItWasPromisedOnceShown();
+  TestFocusMovingToAPendingPageTakesTheKeyboardFromTheShownOne();
   std::puts("ok");
   return 0;
 }

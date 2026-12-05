@@ -142,11 +142,10 @@ class WaylandHostTests(unittest.TestCase):
         host = (LINUX / 'ac_linux_app_host.cc').read_text()
         keyboard = host[host.index('bool SetNativeKeyboard('):]
         keyboard = keyboard[:keyboard.index('\n  }\n')]
-        self.assertIn('wanted_keyboard_pages_.Want(window_handle, *view)', keyboard)
-        self.assertIn('wanted_keyboard_pages_.Want(window_handle, 0)', keyboard)
-        self.assertLess(keyboard.index('if (!target)'),
-                        keyboard.index('wanted_keyboard_pages_.Want(window_handle, *view)'))
-        self.assertLess(keyboard.index('wanted_keyboard_pages_.Want(window_handle, *view)'),
+        self.assertIn('wanted_keyboard_pages_.Want(window_handle, target ? page : 0)', keyboard)
+        self.assertLess(keyboard.index('HostedBrowserWithSurface(page)'),
+                        keyboard.index('wanted_keyboard_pages_.Want('))
+        self.assertLess(keyboard.index('wanted_keyboard_pages_.Want('),
                         keyboard.index('SetWaylandPageKeyboard(target, true)'))
         show = host[host.index('base::DictValue ShowTab('):]
         show = show[:show.index('\n  }\n')]
@@ -157,6 +156,20 @@ class WaylandHostTests(unittest.TestCase):
                         show.index('wanted_keyboard_pages_.Wants('))
         self.assertIn('wanted_keyboard_pages_.ForgetPage(page)', host)
         self.assertIn('wanted_keyboard_pages_.ForgetWindow(window_handle)', host)
+
+    def test_focus_moving_to_a_pending_page_releases_the_shown_page_at_once(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        keyboard = host[host.index('bool SetNativeKeyboard('):]
+        keyboard = keyboard[:keyboard.index('\n  }\n')]
+        pending = keyboard[keyboard.index('KeyboardRequest::kReleaseOtherPagesUntilShown'):]
+        pending = pending[:pending.index('return true;')]
+        self.assertIn('ReleasePageKeyboards(window_handle, target)', pending)
+        self.assertIn('ReleasePageKeyboards(window_handle, nullptr)', keyboard)
+        release = host[host.index('void ReleasePageKeyboards('):]
+        release = release[:release.index('\n  }\n')]
+        self.assertIn('browser != keep && hosted.parent == window_handle', release)
+        self.assertIn('++hosted.focus_generation', release)
+        self.assertIn('SetWaylandPageKeyboard(browser, false)', release)
 
 if __name__ == '__main__':
     unittest.main()

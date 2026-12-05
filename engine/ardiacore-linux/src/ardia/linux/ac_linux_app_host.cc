@@ -167,9 +167,11 @@ using linux_app::HideX11PageWindow;
 using linux_app::InstallWaylandHooks;
 using linux_app::IsRunningOnWayland;
 using linux_app::IsRunningOnX11;
+using linux_app::KeyboardRequest;
 using linux_app::LinuxDisplayInfo;
 using linux_app::LinuxFdWatchRegistry;
 using linux_app::ParkX11PageWindow;
+using linux_app::PlanKeyboardRequest;
 using linux_app::PageNoticeJson;
 using linux_app::PagePlacement;
 using linux_app::ParseDecimalUint64;
@@ -2188,28 +2190,32 @@ class LinuxAppHost : public BrowserCollectionObserver,
     if (!IsRunningOnWayland() || window_handle == 0) {
       return false;
     }
-    const std::optional<uint64_t> view =
-        ParseDecimalUint64(StringArg(args, "view"));
-    if (view && *view != 0) {
-      Browser* target = HostedBrowserWithSurface(*view);
-      if (!target) {
-        wanted_keyboard_pages_.Want(window_handle, 0);
-        return false;
-      }
-      wanted_keyboard_pages_.Want(window_handle, *view);
-      if (hosted_.at(target).parent == window_handle) {
-        SetWaylandPageKeyboard(target, true);
-      }
+    const uint64_t page =
+        ParseDecimalUint64(StringArg(args, "view")).value_or(0);
+    Browser* target = page != 0 ? HostedBrowserWithSurface(page) : nullptr;
+    wanted_keyboard_pages_.Want(window_handle, target ? page : 0);
+    const KeyboardRequest request = PlanKeyboardRequest(
+        target != nullptr,
+        target && hosted_.at(target).parent == window_handle);
+    if (request == KeyboardRequest::kGivePageTheKeyboard) {
+      SetWaylandPageKeyboard(target, true);
       return true;
     }
-    wanted_keyboard_pages_.Want(window_handle, 0);
+    if (request == KeyboardRequest::kReleaseOtherPagesUntilShown) {
+      ReleasePageKeyboards(window_handle, target);
+      return true;
+    }
+    ReleasePageKeyboards(window_handle, nullptr);
+    return page == 0;
+  }
+
+  void ReleasePageKeyboards(uint64_t window_handle, Browser* keep) {
     for (auto& [browser, hosted] : hosted_) {
-      if (hosted.parent == window_handle) {
+      if (browser != keep && hosted.parent == window_handle) {
         ++hosted.focus_generation;
         SetWaylandPageKeyboard(browser, false);
       }
     }
-    return true;
   }
 
   bool AppAttachedPage(Browser* browser, uint64_t parent) const {
