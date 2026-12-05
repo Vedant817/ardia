@@ -7,7 +7,7 @@ import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 
 const USAGE = `usage: node scripts/linux/smoke-gpui.mjs (--app DIR | --package FILE) --out DIR [options]
@@ -40,6 +40,10 @@ Options:
   --wayland              run on a headless sway (WLR_BACKENDS=headless, pixman) with no X display, letting
                          ardia-launch choose native Wayland; needs sway, swaymsg, grim and wtype
   --no-sandbox           pass --no-sandbox to Ardia
+  --compositor           run on a compositing display (composited-start): reuse the compositing manager that owns
+                         _NET_WM_CM_S<default screen> or start xcompmgr and wait for it, so Chromium sees a
+                         compositing desktop as on GNOME, KDE and XWayland and hosted pages take the frame-hint path;
+                         the launch fails if no compositor comes up or the one it started goes away
   -h, --help             show this help`;
 
 export const SOCKET_NAME = "ArdiaControl.sock";
@@ -58,6 +62,7 @@ export function parseArgs(argv) {
     xvfb: true,
     wayland: false,
     noSandbox: false,
+    compositor: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -81,6 +86,7 @@ export function parseArgs(argv) {
     else if (flag === "--no-xvfb") options.xvfb = false;
     else if (flag === "--wayland") options.wayland = true;
     else if (flag === "--no-sandbox") options.noSandbox = true;
+    else if (flag === "--compositor") options.compositor = true;
     else if (flag === "-h" || flag === "--help") options.help = true;
     else throw new Error(`unknown argument ${flag}`);
   }
@@ -375,7 +381,14 @@ function startSmokeServer() {
   });
 }
 
-export function backtraceCommand({ debuggerPath, launcher, args, xvfb }) {
+export const COMPOSITED_START = fileURLToPath(new URL("./composited-start", import.meta.url));
+
+export function launchCommand({ launcher, args, xvfb, compositor }) {
+  const target = compositor ? [COMPOSITED_START, launcher, ...args] : [launcher, ...args];
+  return xvfb ? ["xvfb-run", [...XVFB_ARGS, ...target]] : [target[0], target.slice(1)];
+}
+
+export function backtraceCommand({ debuggerPath, launcher, args, xvfb, compositor }) {
   const script = readFileSync(launcher).subarray(0, 2).toString("latin1") === "#!";
   const target = script ? ["bash", launcher] : [launcher];
   const gdbArgs = [
@@ -390,13 +403,13 @@ export function backtraceCommand({ debuggerPath, launcher, args, xvfb }) {
     "-ex", "x/64gx $sp",
     "--args", ...target, ...args,
   ];
-  return xvfb ? ["xvfb-run", [...XVFB_ARGS, debuggerPath, ...gdbArgs]] : [debuggerPath, gdbArgs];
+  return launchCommand({ launcher: debuggerPath, args: gdbArgs, xvfb, compositor });
 }
 
 export const XVFB_ARGS = ["-a", "-s", "-screen 0 1280x1024x24"];
 export const SHARED_WAYLAND_LIBRARY = "libwayland-client.so.0";
 
-export function displayLaunch({ xvfb = true, wayland = null, noSandbox = false }, launcher, baseEnv) {
+export function displayLaunch({ xvfb = true, wayland = null, noSandbox = false, compositor = false }, launcher, baseEnv) {
   const env = { ...baseEnv };
   const ardiaArgs = ["--no-onboarding"];
   delete env.WAYLAND_SOCKET;
@@ -413,13 +426,9 @@ export function displayLaunch({ xvfb = true, wayland = null, noSandbox = false }
   }
   if (noSandbox) ardiaArgs.push("--no-sandbox");
   const underXvfb = xvfb && !wayland;
-  return {
-    command: underXvfb ? "xvfb-run" : launcher,
-    args: underXvfb ? [...XVFB_ARGS, launcher, ...ardiaArgs] : ardiaArgs,
-    ardiaArgs,
-    env,
-    xvfb: underXvfb,
-  };
+  const composited = compositor && !wayland;
+  const [command, args] = wayland ? [launcher, ardiaArgs] : launchCommand({ launcher, args: ardiaArgs, xvfb: underXvfb, compositor: composited });
+  return { command, args, ardiaArgs, env, xvfb: underXvfb, compositor: composited };
 }
 
 export const SWAY_OUTPUT = { width: 1280, height: 1024 };
@@ -1130,7 +1139,7 @@ export async function quitOnceReady(dataDir, { signal = null, until = Date.now()
 }
 
 export function captureBacktrace(launch, debuggerPath, outRoot, deadline = 180_000, drive = null) {
-  const [command, args] = backtraceCommand({ debuggerPath, launcher: launch.launcher, args: launch.args, xvfb: launch.xvfb });
+  const [command, args] = backtraceCommand({ debuggerPath, launcher: launch.launcher, args: launch.args, xvfb: launch.xvfb, compositor: launch.compositor });
   return new Promise((resolvePromise) => {
     let text = "";
     let settled = false;
@@ -1264,9 +1273,13 @@ export async function runSmoke(options) {
     server = await startSmokeServer();
 
     const baseEnv = { ...process.env, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, RUST_LOG: "info", [RUN_MARKER]: randomUUID() };
-    const { command, args, ardiaArgs, env, xvfb } = displayLaunch({ xvfb: options.xvfb, wayland: sway, noSandbox: options.noSandbox }, layout.launcher, baseEnv);
+    const { command, args, ardiaArgs, env, xvfb, compositor } = displayLaunch(
+      { xvfb: options.xvfb, wayland: sway, noSandbox: options.noSandbox, compositor: options.compositor },
+      layout.launcher,
+      baseEnv,
+    );
 
-    launch = { launcher: layout.launcher, args: ardiaArgs, env, cwd: layout.runtime, xvfb };
+    launch = { launcher: layout.launcher, args: ardiaArgs, env, cwd: layout.runtime, xvfb, compositor };
     proc = spawn(command, args, {
       cwd: layout.runtime,
       env,
