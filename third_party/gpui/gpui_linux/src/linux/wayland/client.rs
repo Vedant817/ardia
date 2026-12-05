@@ -806,12 +806,27 @@ fn keyboard_state_changed(old: EffectiveKeyboard, new: EffectiveKeyboard) -> boo
     old.mods != new.mods || old.layout != new.layout
 }
 
-fn note_key_for_repeat(
+#[derive(Clone, Copy)]
+struct KeyEventPlan {
+    repeat_id: u64,
+    keysym: xkb::Keysym,
+    modifier: bool,
+}
+
+fn plan_key_event(
     repeat: &mut KeyRepeat,
+    keymap_state: &xkb::State,
     key_state: wl_keyboard::KeyState,
     keycode: xkb::Keycode,
-) -> u64 {
-    repeat.key_event(key_state == wl_keyboard::KeyState::Pressed, keycode)
+) -> KeyEventPlan {
+    let keysym = keymap_state.key_get_one_sym(keycode);
+    let modifier = keysym.is_modifier_key();
+    let repeat_id = repeat.key_event(key_state == wl_keyboard::KeyState::Pressed, keycode);
+    KeyEventPlan {
+        repeat_id,
+        keysym,
+        modifier,
+    }
 }
 
 fn update_keyboard_modifiers(
@@ -2743,13 +2758,22 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 };
                 let keycode = Keycode::from(key + MIN_KEYCODE);
-                let repeat_id = note_key_for_repeat(&mut state.repeat, key_state, keycode);
+                let plan = {
+                    let state = &mut *state;
+                    plan_key_event(
+                        &mut state.repeat,
+                        state.keymap_state.as_ref().unwrap(),
+                        key_state,
+                        keycode,
+                    )
+                };
+                let repeat_id = plan.repeat_id;
+                let keysym = plan.keysym;
                 let keymap_state = state.keymap_state.as_ref().unwrap();
-                let keysym = keymap_state.key_get_one_sym(keycode);
 
                 if focused_window.native_keyboard() {
                     let pressed = key_state == wl_keyboard::KeyState::Pressed;
-                    let keystroke = (pressed && !keysym.is_modifier_key())
+                    let keystroke = (pressed && !plan.modifier)
                         .then(|| keystroke_from_xkb(keymap_state, state.modifiers, keycode));
                     drop(state);
                     if let Some(keystroke) = keystroke {
@@ -2787,7 +2811,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 }
 
                 match key_state {
-                    wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
+                    wl_keyboard::KeyState::Pressed if !plan.modifier => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
                         if let Some(mut compose) = state.compose_state.take() {
@@ -2850,7 +2874,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         focused_window.handle_input(input);
                         this.start_key_repeat(repeat_id, keycode, RepeatTarget::Window, keystroke);
                     }
-                    wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
+                    wl_keyboard::KeyState::Released if !plan.modifier => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
                             keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
                         });
@@ -4033,9 +4057,6 @@ mod tests {
         let right_shift = xkb::Keycode::from(62u32);
         let right_arrow = xkb::Keycode::from(114u32);
         let mut keymap_state = xkb::State::new(&keymap);
-        assert!(keymap_state.key_get_one_sym(left_shift).is_modifier_key());
-        assert!(keymap_state.key_get_one_sym(right_shift).is_modifier_key());
-        assert!(!keymap_state.key_get_one_sym(right_arrow).is_modifier_key());
         let shift: xkb::ModMask = 1 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
         let mut repeat = KeyRepeat {
             characters_per_second: 25,
@@ -4044,12 +4065,17 @@ mod tests {
             current_keycode: None,
             target: None,
         };
-        note_key_for_repeat(&mut repeat, wl_keyboard::KeyState::Pressed, left_shift);
+        let pressed = wl_keyboard::KeyState::Pressed;
+        let left_shift_press = plan_key_event(&mut repeat, &keymap_state, pressed, left_shift);
+        assert!(left_shift_press.modifier);
         update_keyboard_modifiers(&mut keymap_state, &mut repeat, shift, 0, 0, 0);
-        let id = note_key_for_repeat(&mut repeat, wl_keyboard::KeyState::Pressed, right_arrow);
+        let arrow_press = plan_key_event(&mut repeat, &keymap_state, pressed, right_arrow);
+        assert!(!arrow_press.modifier);
+        let id = arrow_press.repeat_id;
         assert!(repeat.start(id, right_arrow, RepeatTarget::Window));
         let held = effective_keyboard(&keymap_state);
-        note_key_for_repeat(&mut repeat, wl_keyboard::KeyState::Pressed, right_shift);
+        let right_shift_press = plan_key_event(&mut repeat, &keymap_state, pressed, right_shift);
+        assert!(right_shift_press.modifier);
         update_keyboard_modifiers(&mut keymap_state, &mut repeat, shift, 0, 0, 0);
         assert_eq!(effective_keyboard(&keymap_state), held);
         assert!(!repeat.is_current(id, right_arrow, RepeatTarget::Window));
