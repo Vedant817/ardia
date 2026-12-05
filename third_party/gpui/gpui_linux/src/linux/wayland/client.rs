@@ -727,6 +727,73 @@ pub(crate) struct KeyRepeat {
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+    page_repeat: bool,
+}
+
+impl KeyRepeat {
+    fn page_key_event(&mut self, pressed: bool, keycode: xkb::Keycode) -> u64 {
+        if pressed || self.current_keycode == Some(keycode) {
+            self.current_id += 1;
+            self.current_keycode = None;
+            self.page_repeat = false;
+        }
+        self.current_id
+    }
+
+    fn start_page_repeat(&mut self, id: u64, keycode: xkb::Keycode) -> bool {
+        if self.current_id != id || self.characters_per_second == 0 {
+            return false;
+        }
+        self.current_keycode = Some(keycode);
+        self.page_repeat = true;
+        true
+    }
+
+    fn page_repeat_is_current(&self, id: u64, keycode: xkb::Keycode) -> bool {
+        self.page_repeat && self.current_id == id && self.current_keycode == Some(keycode)
+    }
+
+    fn stop_page_repeat(&mut self) {
+        if self.page_repeat {
+            self.current_id += 1;
+            self.current_keycode = None;
+            self.page_repeat = false;
+        }
+    }
+
+    fn set_rate(&mut self, characters_per_second: u32, delay: Duration) {
+        self.characters_per_second = characters_per_second;
+        self.delay = delay;
+        if characters_per_second == 0 {
+            self.stop_page_repeat();
+        }
+    }
+}
+
+fn keyboard_state_changed(
+    old_modifiers: (Modifiers, Capslock),
+    new_modifiers: (Modifiers, Capslock),
+    old_layout: u32,
+    new_layout: u32,
+) -> bool {
+    old_modifiers != new_modifiers || old_layout != new_layout
+}
+
+fn post_repeating(
+    host: Rc<dyn crate::linux::HostLoop>,
+    delay: Duration,
+    interval: Duration,
+    mut tick: Box<dyn FnMut() -> bool>,
+) {
+    let next_host = host.clone();
+    host.post_task(
+        delay,
+        Box::new(move || {
+            if tick() {
+                post_repeating(next_host, interval, interval, tick);
+            }
+        }),
+    );
 }
 
 pub(crate) enum PendingActivation {
@@ -965,46 +1032,60 @@ impl WaylandClientStatePtr {
             return;
         };
         let mut state = client.borrow_mut();
-        let rate = state.repeat.characters_per_second;
-        if state.repeat.current_id != id || rate == 0 {
+        if !state.repeat.start_page_repeat(id, keycode) {
             return;
         }
-        state.repeat.current_keycode = Some(keycode);
-        let repeat_interval = Duration::from_secs(1) / rate;
+        let interval = Duration::from_secs(1) / state.repeat.characters_per_second;
         let delay = state.repeat.delay;
         let held = KeyDownEvent {
             keystroke,
             is_held: true,
             prefer_character_input: false,
         };
+        if let Some(host) = state.host.as_ref().map(|host| host.host.clone()) {
+            drop(state);
+            let this = self.clone();
+            post_repeating(
+                host,
+                delay,
+                interval,
+                Box::new(move || this.repeat_page_key_once(id, keycode, &held)),
+            );
+            return;
+        }
         let this = self.clone();
         let inserted = state.loop_handle.insert_source(
             Timer::from_duration(delay),
             move |event_timestamp, _metadata, _| {
-                let Some(client) = this.0.upgrade() else {
-                    return TimeoutAction::Drop;
-                };
-                let state = client.borrow();
-                let same_press =
-                    id == state.repeat.current_id && state.repeat.current_keycode == Some(keycode);
-                let window = state.keyboard_focused_window.clone();
-                drop(state);
-                let Some(window) = window else {
-                    return TimeoutAction::Drop;
-                };
-                let used = same_press
-                    && window.native_keyboard()
-                    && window.offer_key_before_native_view(held.clone());
-                if page_key_repeats(same_press, window.native_keyboard(), used) {
-                    TimeoutAction::ToInstant(event_timestamp + repeat_interval)
+                if this.repeat_page_key_once(id, keycode, &held) {
+                    TimeoutAction::ToInstant(event_timestamp + interval)
                 } else {
                     TimeoutAction::Drop
                 }
             },
         );
         if inserted.is_err() {
-            state.repeat.current_keycode = None;
+            state.repeat.stop_page_repeat();
         }
+    }
+
+    fn repeat_page_key_once(&self, id: u64, keycode: xkb::Keycode, held: &KeyDownEvent) -> bool {
+        let Some(client) = self.0.upgrade() else {
+            return false;
+        };
+        let Ok(state) = client.try_borrow() else {
+            return true;
+        };
+        let same_press = state.repeat.page_repeat_is_current(id, keycode);
+        let window = state.keyboard_focused_window.clone();
+        drop(state);
+        let Some(window) = window else {
+            return false;
+        };
+        let used = same_press
+            && window.native_keyboard()
+            && window.offer_key_before_native_view(held.clone());
+        page_key_repeats(same_press, window.native_keyboard(), used)
     }
 
     fn keyboard_moved_in_batch(&self) -> bool {
@@ -1457,6 +1538,7 @@ impl WaylandConnection {
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
+                page_repeat: false,
             },
             modifiers: Modifiers {
                 shift: false,
@@ -2444,8 +2526,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat.characters_per_second = rate as u32;
-                state.repeat.delay = Duration::from_millis(delay as u64);
+                state.repeat.set_rate(
+                    rate.max(0) as u32,
+                    Duration::from_millis(delay.max(0) as u64),
+                );
             }
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(format),
@@ -2518,6 +2602,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
+                let old_modifiers = (state.modifiers, state.capslock);
                 let keymap_state = state.keymap_state.as_mut().unwrap();
                 let old_layout =
                     keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
@@ -2525,6 +2610,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.modifiers = modifiers_from_xkb(keymap_state);
                 let keymap_state = state.keymap_state.as_mut().unwrap();
                 state.capslock = capslock_from_xkb(keymap_state);
+                if keyboard_state_changed(
+                    old_modifiers,
+                    (state.modifiers, state.capslock),
+                    old_layout,
+                    group,
+                ) {
+                    state.repeat.stop_page_repeat();
+                }
 
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: state.modifiers,
@@ -2567,12 +2660,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let keysym = keymap_state.key_get_one_sym(keycode);
 
                 if focused_window.native_keyboard() {
-                    let keystroke = (key_state == wl_keyboard::KeyState::Pressed
-                        && !keysym.is_modifier_key())
-                    .then(|| keystroke_from_xkb(keymap_state, state.modifiers, keycode));
-                    state.repeat.current_id += 1;
-                    state.repeat.current_keycode = None;
-                    let repeat_id = state.repeat.current_id;
+                    let pressed = key_state == wl_keyboard::KeyState::Pressed;
+                    let keystroke = (pressed && !keysym.is_modifier_key())
+                        .then(|| keystroke_from_xkb(keymap_state, state.modifiers, keycode));
+                    let repeat_id = state.repeat.page_key_event(pressed, keycode);
                     drop(state);
                     if let Some(keystroke) = keystroke {
                         let event = KeyDownEvent {
@@ -2650,6 +2741,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                         state.repeat.current_id += 1;
                         state.repeat.current_keycode = Some(keycode);
+                        state.repeat.page_repeat = false;
 
                         let rate = state.repeat.characters_per_second;
                         let repeat_interval = Duration::from_secs(1) / rate.max(1);
@@ -3684,6 +3776,134 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    fn page_repeat_of(keycode: u32) -> (KeyRepeat, u64, xkb::Keycode) {
+        let keycode = xkb::Keycode::from(keycode);
+        let mut repeat = KeyRepeat {
+            characters_per_second: 25,
+            delay: Duration::from_millis(400),
+            current_id: 0,
+            current_keycode: None,
+            page_repeat: false,
+        };
+        let id = repeat.page_key_event(true, keycode);
+        assert!(repeat.start_page_repeat(id, keycode));
+        assert!(repeat.page_repeat_is_current(id, keycode));
+        (repeat, id, keycode)
+    }
+
+    #[derive(Default)]
+    struct PostedTasks(RefCell<Vec<(Duration, Box<dyn FnOnce()>)>>);
+
+    impl crate::linux::HostLoop for PostedTasks {
+        fn watch_fd(
+            &self,
+            _fd: std::os::fd::RawFd,
+            _interest: crate::linux::FdInterest,
+            _callback: Box<dyn FnMut()>,
+        ) -> anyhow::Result<crate::linux::HostWatch> {
+            Ok(crate::linux::HostWatch(0))
+        }
+
+        fn unwatch(&self, _watch: crate::linux::HostWatch) {}
+
+        fn post_task(&self, delay: Duration, task: Box<dyn FnOnce()>) {
+            self.0.borrow_mut().push((delay, task));
+        }
+
+        fn request_quit(&self) {}
+    }
+
+    #[test]
+    fn an_attached_page_repeat_runs_on_host_tasks_until_its_press_ends() {
+        let host = Rc::new(PostedTasks::default());
+        let ticks = Rc::new(Cell::new(0));
+        let counted = ticks.clone();
+        post_repeating(
+            host.clone(),
+            Duration::from_millis(400),
+            Duration::from_millis(40),
+            Box::new(move || {
+                counted.set(counted.get() + 1);
+                counted.get() < 3
+            }),
+        );
+        let mut delays = Vec::new();
+        loop {
+            let next = host.0.borrow_mut().pop();
+            let Some((delay, task)) = next else {
+                break;
+            };
+            delays.push(delay);
+            task();
+        }
+        assert_eq!(
+            delays,
+            [
+                Duration::from_millis(400),
+                Duration::from_millis(40),
+                Duration::from_millis(40)
+            ]
+        );
+        assert_eq!(ticks.get(), 3);
+    }
+
+    #[test]
+    fn a_page_repeat_ends_when_modifiers_capslock_or_layout_change() {
+        let plain = (Modifiers::default(), Capslock::default());
+        let shifted = (
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            Capslock::default(),
+        );
+        let capslocked = (Modifiers::default(), Capslock { on: true });
+        assert!(!keyboard_state_changed(plain, plain, 0, 0));
+        assert!(keyboard_state_changed(plain, shifted, 0, 0));
+        assert!(keyboard_state_changed(plain, capslocked, 0, 0));
+        assert!(keyboard_state_changed(plain, plain, 0, 1));
+        let (mut repeat, id, keycode) = page_repeat_of(21);
+        repeat.stop_page_repeat();
+        assert!(!repeat.page_repeat_is_current(id, keycode));
+    }
+
+    #[test]
+    fn releasing_another_key_keeps_a_page_repeat_but_its_own_release_or_a_press_ends_it() {
+        let (mut repeat, id, keycode) = page_repeat_of(21);
+        let other_key = xkb::Keycode::from(38u32);
+        repeat.page_key_event(false, other_key);
+        assert!(repeat.page_repeat_is_current(id, keycode));
+        repeat.page_key_event(false, keycode);
+        assert!(!repeat.page_repeat_is_current(id, keycode));
+        let (mut repeat, id, keycode) = page_repeat_of(21);
+        repeat.page_key_event(true, other_key);
+        assert!(!repeat.page_repeat_is_current(id, keycode));
+    }
+
+    #[test]
+    fn a_repeat_rate_of_zero_ends_a_page_repeat_and_starts_none() {
+        let (mut repeat, id, keycode) = page_repeat_of(21);
+        repeat.set_rate(0, Duration::from_millis(400));
+        assert!(!repeat.page_repeat_is_current(id, keycode));
+        let next = repeat.page_key_event(true, keycode);
+        assert!(!repeat.start_page_repeat(next, keycode));
+    }
+
+    #[test]
+    fn stopping_a_page_repeat_leaves_the_windows_own_repeat_alone() {
+        let mut repeat = KeyRepeat {
+            characters_per_second: 25,
+            delay: Duration::from_millis(400),
+            current_id: 7,
+            current_keycode: Some(xkb::Keycode::from(21u32)),
+            page_repeat: false,
+        };
+        repeat.stop_page_repeat();
+        repeat.set_rate(0, Duration::from_millis(400));
+        assert_eq!(repeat.current_id, 7);
+        assert_eq!(repeat.current_keycode, Some(xkb::Keycode::from(21u32)));
+    }
 
     #[test]
     fn a_shortcut_the_app_uses_over_a_page_repeats_until_released_refocused_or_left() {
