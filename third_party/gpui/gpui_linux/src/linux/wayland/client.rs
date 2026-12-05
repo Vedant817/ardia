@@ -538,6 +538,14 @@ pub(crate) fn claims_key(
     }
 }
 
+pub(crate) fn page_key_repeats(
+    same_press: bool,
+    page_has_keyboard: bool,
+    used_by_app: bool,
+) -> bool {
+    same_press && page_has_keyboard && used_by_app
+}
+
 pub(crate) fn mapped_wayland_clients(maps: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for line in maps.lines() {
@@ -949,6 +957,53 @@ impl WaylandClientStatePtr {
             && let Ok(mut state) = client.try_borrow_mut()
         {
             state.keyboard_moved_in_batch = moved;
+        }
+    }
+
+    fn repeat_page_key(&self, id: u64, keycode: xkb::Keycode, keystroke: Keystroke) {
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = client.borrow_mut();
+        let rate = state.repeat.characters_per_second;
+        if state.repeat.current_id != id || rate == 0 {
+            return;
+        }
+        state.repeat.current_keycode = Some(keycode);
+        let repeat_interval = Duration::from_secs(1) / rate;
+        let delay = state.repeat.delay;
+        let held = KeyDownEvent {
+            keystroke,
+            is_held: true,
+            prefer_character_input: false,
+        };
+        let this = self.clone();
+        let inserted = state.loop_handle.insert_source(
+            Timer::from_duration(delay),
+            move |event_timestamp, _metadata, _| {
+                let Some(client) = this.0.upgrade() else {
+                    return TimeoutAction::Drop;
+                };
+                let state = client.borrow();
+                let same_press =
+                    id == state.repeat.current_id && state.repeat.current_keycode == Some(keycode);
+                let window = state.keyboard_focused_window.clone();
+                drop(state);
+                let Some(window) = window else {
+                    return TimeoutAction::Drop;
+                };
+                let used = same_press
+                    && window.native_keyboard()
+                    && window.offer_key_before_native_view(held.clone());
+                if page_key_repeats(same_press, window.native_keyboard(), used) {
+                    TimeoutAction::ToInstant(event_timestamp + repeat_interval)
+                } else {
+                    TimeoutAction::Drop
+                }
+            },
+        );
+        if inserted.is_err() {
+            state.repeat.current_keycode = None;
         }
     }
 
@@ -2517,10 +2572,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     .then(|| keystroke_from_xkb(keymap_state, state.modifiers, keycode));
                     state.repeat.current_id += 1;
                     state.repeat.current_keycode = None;
+                    let repeat_id = state.repeat.current_id;
                     drop(state);
                     if let Some(keystroke) = keystroke {
                         let event = KeyDownEvent {
-                            keystroke,
+                            keystroke: keystroke.clone(),
                             is_held: false,
                             prefer_character_input: false,
                         };
@@ -2534,6 +2590,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             this.keyboard_moved_in_batch(),
                         ) {
                             focused_window.claim_native_key(time, key);
+                        }
+                        if page_key_repeats(true, focused_window.native_keyboard(), used) {
+                            this.repeat_page_key(repeat_id, keycode, keystroke);
                         }
                     }
                     return;
@@ -3625,6 +3684,18 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn a_shortcut_the_app_uses_over_a_page_repeats_until_released_refocused_or_left() {
+        let held_zoom = page_key_repeats(true, true, true);
+        let after_release_or_another_key = page_key_repeats(false, true, true);
+        let after_the_chrome_takes_the_keyboard = page_key_repeats(true, false, true);
+        let once_the_app_leaves_it_to_the_page = page_key_repeats(true, true, false);
+        assert!(held_zoom);
+        assert!(!after_release_or_another_key);
+        assert!(!after_the_chrome_takes_the_keyboard);
+        assert!(!once_the_app_leaves_it_to_the_page);
+    }
 
     #[test]
     fn a_key_the_chrome_takes_right_after_it_takes_the_keyboard_back_is_claimed_from_the_page() {
