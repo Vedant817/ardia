@@ -41,6 +41,7 @@ bool ShowWaylandPageInParent(BrowserWindowInterface* browser,
                              double scale,
                              bool size_from_frame);
 bool PlaceWaylandPage(BrowserWindowInterface* browser,
+                      uint64_t parent,
                       const gfx::Rect& frame,
                       const gfx::Rect& clip_in_frame,
                       double scale);

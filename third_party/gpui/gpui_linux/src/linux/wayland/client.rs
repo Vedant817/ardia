@@ -422,6 +422,7 @@ pub(crate) struct WaylandClientState {
     pub common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
     text_input_entered: bool,
+    keyboard_moved_in_batch: bool,
     host: Option<HostDisplay>,
     pointer_native_view: Option<(Rc<super::WaylandNativeViews>, gpui::NativeViewId)>,
 }
@@ -439,8 +440,10 @@ fn dispatch_host_queue(queue: &HostQueue, client: &WaylandClientStatePtr) {
     let Ok(mut queue) = queue.try_borrow_mut() else {
         return;
     };
-    let mut client = client.clone();
-    queue.dispatch_pending(&mut client).log_err();
+    client.set_keyboard_moved_in_batch(false);
+    let mut dispatching = client.clone();
+    queue.dispatch_pending(&mut dispatching).log_err();
+    client.set_keyboard_moved_in_batch(false);
 }
 
 fn flush_would_block(error: &wayland_backend::client::WaylandError) -> bool {
@@ -506,6 +509,10 @@ fn arm_flush_retry(
     }
 }
 
+pub(crate) fn ime_waits_for_host_turn(host_attached: bool) -> bool {
+    host_attached
+}
+
 pub(crate) fn reenables_ime(text_input_entered: bool, focused_page_has_keyboard: bool) -> bool {
     text_input_entered && !focused_page_has_keyboard
 }
@@ -516,9 +523,13 @@ pub(crate) fn claims_key(
     pressed: bool,
     modifier: bool,
     used_before_page: bool,
+    keyboard_moved_in_batch: bool,
 ) -> bool {
     if !pressed || modifier {
         return false;
+    }
+    if keyboard_moved_in_batch {
+        return true;
     }
     if page_has_keyboard {
         used_before_page
@@ -933,7 +944,51 @@ impl WaylandClientStatePtr {
         }
     }
 
+    pub(crate) fn set_keyboard_moved_in_batch(&self, moved: bool) {
+        if let Some(client) = self.0.upgrade()
+            && let Ok(mut state) = client.try_borrow_mut()
+        {
+            state.keyboard_moved_in_batch = moved;
+        }
+    }
+
+    fn keyboard_moved_in_batch(&self) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|client| {
+                client
+                    .try_borrow()
+                    .ok()
+                    .map(|state| state.keyboard_moved_in_batch)
+            })
+            .unwrap_or(false)
+    }
+
+    fn host_loop_for_ime(&self) -> Option<Rc<dyn crate::linux::HostLoop>> {
+        self.0.upgrade().and_then(|client| {
+            client
+                .try_borrow()
+                .ok()
+                .and_then(|state| state.host.as_ref().map(|host| host.host.clone()))
+        })
+    }
+
     pub(crate) fn native_view_gave_back_keyboard(&self) {
+        let host = self.host_loop_for_ime();
+        if ime_waits_for_host_turn(host.is_some())
+            && let Some(host) = host
+        {
+            let client = self.clone();
+            host.post_task(
+                Duration::ZERO,
+                Box::new(move || client.reenable_ime_if_wanted()),
+            );
+            return;
+        }
+        self.reenable_ime_if_wanted();
+    }
+
+    fn reenable_ime_if_wanted(&self) {
         let reenable = self
             .0
             .upgrade()
@@ -1382,6 +1437,7 @@ impl WaylandConnection {
             registrations: Vec::new(),
             ime_enabled: None,
             text_input_entered: false,
+            keyboard_moved_in_batch: false,
             host: None,
             pointer_native_view: None,
         }));
@@ -2469,7 +2525,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             prefer_character_input: false,
                         };
                         let used = focused_window.offer_key_before_native_view(event);
-                        if claims_key(true, true, true, false, used) {
+                        if claims_key(
+                            true,
+                            true,
+                            true,
+                            false,
+                            used,
+                            this.keyboard_moved_in_batch(),
+                        ) {
                             focused_window.claim_native_key(time, key);
                         }
                     }
@@ -2570,8 +2633,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             .unwrap();
 
                         drop(state);
-                        if claims_key(false, focused_window.has_native_views(), true, false, false)
-                        {
+                        if claims_key(
+                            false,
+                            focused_window.has_native_views(),
+                            true,
+                            false,
+                            false,
+                            this.keyboard_moved_in_batch(),
+                        ) {
                             focused_window.claim_native_key(time, key);
                         }
                         focused_window.handle_input(input);
@@ -3560,19 +3629,25 @@ mod tests {
     #[test]
     fn a_key_the_chrome_takes_right_after_it_takes_the_keyboard_back_is_claimed_from_the_page() {
         let batch = [
-            (true, true, true, false, true),
-            (false, true, true, false, false),
-            (false, true, true, false, false),
-            (false, true, false, false, false),
-            (false, true, true, true, false),
+            (true, true, true, false, true, false),
+            (false, true, true, false, false, true),
+            (false, true, true, false, false, true),
+            (false, true, false, false, false, true),
+            (false, true, true, true, false, true),
         ];
         let claimed: Vec<bool> = batch
             .iter()
-            .map(|&(page, pages, pressed, modifier, used)| {
-                claims_key(page, pages, pressed, modifier, used)
+            .map(|&(page, pages, pressed, modifier, used, moved)| {
+                claims_key(page, pages, pressed, modifier, used, moved)
             })
             .collect();
         assert_eq!(claimed, vec![true, true, true, false, false]);
+    }
+
+    #[test]
+    fn a_page_giving_back_the_keyboard_waits_for_the_host_to_release_its_text_input() {
+        assert!(ime_waits_for_host_turn(true));
+        assert!(!ime_waits_for_host_turn(false));
     }
 
     #[test]
@@ -3585,9 +3660,22 @@ mod tests {
 
     #[test]
     fn keys_a_page_keeps_or_a_window_without_pages_never_claim() {
-        assert!(!claims_key(true, true, true, false, false));
-        assert!(!claims_key(false, false, true, false, false));
-        assert!(!claims_key(true, true, false, false, true));
+        assert!(!claims_key(true, true, true, false, false, false));
+        assert!(!claims_key(false, false, true, false, false, false));
+        assert!(!claims_key(true, true, false, false, true, false));
+    }
+
+    #[test]
+    fn typing_after_a_click_moves_the_keyboard_to_another_page_in_the_same_batch_is_claimed() {
+        let before_click = claims_key(true, true, true, false, false, false);
+        let after_click_on_page_b = claims_key(true, true, true, false, false, true);
+        let release_after_click = claims_key(true, true, false, false, false, true);
+        let modifier_after_click = claims_key(true, true, true, true, false, true);
+        assert!(!before_click);
+        assert!(after_click_on_page_b);
+        assert!(!release_after_click);
+        assert!(!modifier_after_click);
+        assert!(!claims_key(true, true, true, false, false, false));
     }
 
     #[test]

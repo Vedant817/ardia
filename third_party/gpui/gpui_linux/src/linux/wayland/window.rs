@@ -1020,6 +1020,9 @@ impl WaylandWindowStatePtr {
 
     fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
         let client = self.state.borrow().client.clone();
+        if self.native_views.focused() != id {
+            client.set_keyboard_moved_in_batch(true);
+        }
         match id {
             Some(_) => {
                 client.native_view_took_keyboard();

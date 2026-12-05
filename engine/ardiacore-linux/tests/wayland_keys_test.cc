@@ -9,6 +9,7 @@ using ardiacore::linux_app::PageNoticeJson;
 using ardiacore::linux_app::PageNotices;
 using ardiacore::linux_app::PagePlacement;
 using ardiacore::linux_app::PlacementClips;
+using ardiacore::linux_app::PopupAnchorOffset;
 using ardiacore::linux_app::ValidPagePlacement;
 
 void TestClaimedKeysAreTakenOnce() {
@@ -115,6 +116,16 @@ void TestPlacementsClampTheClipIntoTheFrame() {
          800);
 }
 
+void TestPopupsAnchorOnTheFullFrameOfAPageClippedAtTheLeftAndTop() {
+  std::optional<PagePlacement> clipped =
+      ValidPagePlacement({120, 80, 800, 600, 200, 150, 600, 450});
+  assert(clipped && PlacementClips(*clipped));
+  assert(PopupAnchorOffset(*clipped) == std::make_pair(120, 80));
+  const int visible_x = clipped->x + clipped->clip_x;
+  const int visible_y = clipped->y + clipped->clip_y;
+  assert(PopupAnchorOffset(*clipped) != std::make_pair(visible_x, visible_y));
+}
+
 int main() {
   TestClaimedKeysAreTakenOnce();
   TestLiveClaimsAreNeverEvictedByCount();
@@ -122,6 +133,7 @@ int main() {
   TestTypingAfterTheChromeTakesTheKeyboardNeverReachesThePage();
   TestPageNoticesKeepOrderAndDropRepeatedFocus();
   TestPlacementsClampTheClipIntoTheFrame();
+  TestPopupsAnchorOnTheFullFrameOfAPageClippedAtTheLeftAndTop();
   std::puts("ok");
   return 0;
 }

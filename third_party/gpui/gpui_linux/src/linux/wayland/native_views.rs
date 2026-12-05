@@ -235,6 +235,10 @@ impl WaylandNativeViews {
         self.focused.get().is_some()
     }
 
+    pub(crate) fn focused(&self) -> Option<NativeViewId> {
+        self.focused.get()
+    }
+
     pub(crate) fn host(&self) -> Option<&Rc<dyn HostLoop>> {
         self.host.as_ref()
     }

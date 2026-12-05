@@ -124,6 +124,10 @@ inline std::optional<PagePlacement> ValidPagePlacement(PagePlacement placement) 
   return placement;
 }
 
+inline std::pair<int, int> PopupAnchorOffset(const PagePlacement& placement) {
+  return {placement.x, placement.y};
+}
+
 inline bool PlacementClips(const PagePlacement& placement) {
   return placement.clip_x != 0 || placement.clip_y != 0 ||
          placement.clip_width != placement.width ||

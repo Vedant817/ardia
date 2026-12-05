@@ -101,6 +101,20 @@ class WaylandHostTests(unittest.TestCase):
         self.assertIn('":wayland_util_static"', group)
         self.assertIn(':wayland_util_static', gn[gn.index('deps = [ "//third_party/expat" ]'):])
 
+    def test_page_popups_anchor_on_the_placed_frame_not_its_visible_part(self):
+        source = (LINUX / 'ac_linux_wayland_host.cc').read_text()
+        place = source[source.index('bool PlaceWaylandPage('):]
+        place = place[:place.index('\n}\n')]
+        self.assertIn('host->toplevel, frame.x(), frame.y())', place)
+        self.assertIn('ui::ArdiaWaylandHostedHostSurface(widget) != host->surface', place)
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        apply = host[host.index('bool ApplyPlacement('):]
+        apply = apply[:apply.index('\n  }\n')]
+        self.assertIn('PopupAnchorOffset(placement)', apply)
+        show = host[host.index('base::DictValue ShowTab('):]
+        show = show[:show.index('\n  }\n')]
+        self.assertLess(show.index('PlacePage('), show.index('ApplyPlacement(browser, hosted, parent)'))
+
     def test_a_deleted_line_that_looks_like_a_file_header_keeps_later_additions(self):
         patch = (
             '--- a/x.cc\n+++ b/x.cc\n@@ -1,3 +1,3 @@\n context\n--- count;\n+++ total;\n+after\n'

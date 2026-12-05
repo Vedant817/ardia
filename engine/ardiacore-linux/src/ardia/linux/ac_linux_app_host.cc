@@ -174,6 +174,7 @@ using linux_app::PageNoticeJson;
 using linux_app::PagePlacement;
 using linux_app::ParseDecimalUint64;
 using linux_app::PlaceWaylandPage;
+using linux_app::PopupAnchorOffset;
 using linux_app::QuestionExchange;
 using linux_app::RememberWaylandHost;
 using linux_app::ReparentX11WindowToRoot;
@@ -1136,8 +1137,8 @@ class LinuxAppHost : public BrowserCollectionObserver,
       hosted.parent = 0;
       hosted.app_owned_placement = false;
       ++hosted.focus_generation;
-      hosted.pending_placement.reset();
-      hosted.pending_placement_window = 0;
+      hosted.placement.reset();
+      hosted.placement_window = 0;
     }
     ForgetWaylandHost(window_handle);
     attached_windows_.Detach(window_handle);
@@ -1407,8 +1408,8 @@ class LinuxAppHost : public BrowserCollectionObserver,
     std::string shown;
     FrameRect place;
     bool app_owned_placement = false;
-    uint64_t pending_placement_window = 0;
-    std::optional<PagePlacement> pending_placement;
+    uint64_t placement_window = 0;
+    std::optional<PagePlacement> placement;
     uint64_t focus_generation = 0;
   };
 
@@ -2101,7 +2102,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       hosted.place = *placed_rect;
     }
     if (IsRunningOnWayland()) {
-      ApplyPendingPlacement(browser, hosted, parent);
+      ApplyPlacement(browser, hosted, parent);
     }
     hosted.shown = key;
     performance_manager::PageLiveStateDecorator::SetIsActiveTab(contents, true);
@@ -2273,34 +2274,30 @@ class LinuxAppHost : public BrowserCollectionObserver,
       return ErrorDict("bad arguments");
     }
     HostedBrowser& hosted = found->second;
-    hosted.pending_placement_window = window_handle;
-    hosted.pending_placement = placement;
+    hosted.placement_window = window_handle;
+    hosted.placement = placement;
     if (!WaylandPageAttachedTo(browser, window_handle)) {
       return ErrorDict("the page is not attached to this window yet");
     }
-    return ApplyPendingPlacement(browser, hosted, window_handle)
+    return ApplyPlacement(browser, hosted, window_handle)
                ? OkDict()
                : ErrorDict("the page could not be placed");
   }
 
-  bool ApplyPendingPlacement(Browser* browser,
-                             HostedBrowser& hosted,
-                             uint64_t window_handle) {
-    if (!hosted.pending_placement ||
-        hosted.pending_placement_window != window_handle) {
+  bool ApplyPlacement(Browser* browser,
+                      HostedBrowser& hosted,
+                      uint64_t window_handle) {
+    if (!hosted.placement || hosted.placement_window != window_handle) {
       return false;
     }
-    const PagePlacement placement = *hosted.pending_placement;
-    const gfx::Rect frame(placement.x, placement.y, placement.width,
-                          placement.height);
-    const gfx::Rect clip(placement.clip_x, placement.clip_y,
-                         placement.clip_width, placement.clip_height);
-    if (!PlaceWaylandPage(browser, frame, clip, DeviceScaleForBrowser(browser))) {
-      return false;
-    }
-    hosted.pending_placement.reset();
-    hosted.pending_placement_window = 0;
-    return true;
+    const PagePlacement placement = *hosted.placement;
+    const auto [anchor_x, anchor_y] = PopupAnchorOffset(placement);
+    return PlaceWaylandPage(
+        browser, window_handle,
+        gfx::Rect(anchor_x, anchor_y, placement.width, placement.height),
+        gfx::Rect(placement.clip_x, placement.clip_y, placement.clip_width,
+                  placement.clip_height),
+        DeviceScaleForBrowser(browser));
   }
 
   std::string KeyboardPage(uint64_t window_handle = 0) const {
