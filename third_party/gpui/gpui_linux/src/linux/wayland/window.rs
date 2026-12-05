@@ -987,6 +987,10 @@ impl WaylandWindowStatePtr {
         self.native_views.has_keyboard()
     }
 
+    pub(crate) fn has_native_views(&self) -> bool {
+        self.native_views.has_views()
+    }
+
     pub(crate) fn offer_key_before_native_view(&self, event: gpui::KeyDownEvent) -> bool {
         let callback = self
             .callbacks

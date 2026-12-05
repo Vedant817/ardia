@@ -54,6 +54,26 @@ void TestStaleClaimsExpireAcrossTheClockWrap() {
   assert(capped.size() == ClaimedKeys::kMostKept);
 }
 
+void TestTypingAfterTheChromeTakesTheKeyboardNeverReachesThePage() {
+  constexpr uint32_t kF6 = 64;
+  constexpr uint32_t kA = 30;
+  constexpr uint32_t kS = 31;
+  const std::pair<uint32_t, uint32_t> held[] = {
+      {100, kF6}, {130, kA}, {160, kS}};
+  ClaimedKeys claims;
+  for (const auto& [time, key] : held) {
+    claims.Claim(time, key);
+  }
+  int delivered_to_page = 0;
+  for (const auto& [time, key] : held) {
+    if (!claims.Take(time, key)) {
+      ++delivered_to_page;
+    }
+  }
+  assert(delivered_to_page == 0);
+  assert(claims.size() == 0);
+}
+
 void TestPageNoticesKeepOrderAndDropRepeatedFocus() {
   PageNotices notices;
   notices.Push(0, false);
@@ -99,6 +119,7 @@ int main() {
   TestClaimedKeysAreTakenOnce();
   TestLiveClaimsAreNeverEvictedByCount();
   TestStaleClaimsExpireAcrossTheClockWrap();
+  TestTypingAfterTheChromeTakesTheKeyboardNeverReachesThePage();
   TestPageNoticesKeepOrderAndDropRepeatedFocus();
   TestPlacementsClampTheClipIntoTheFrame();
   std::puts("ok");

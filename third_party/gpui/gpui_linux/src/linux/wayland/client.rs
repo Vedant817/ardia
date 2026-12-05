@@ -506,6 +506,23 @@ fn arm_flush_retry(
     }
 }
 
+pub(crate) fn claims_key(
+    page_has_keyboard: bool,
+    window_has_pages: bool,
+    pressed: bool,
+    modifier: bool,
+    used_before_page: bool,
+) -> bool {
+    if !pressed || modifier {
+        return false;
+    }
+    if page_has_keyboard {
+        used_before_page
+    } else {
+        window_has_pages
+    }
+}
+
 pub(crate) fn mapped_wayland_clients(maps: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for line in maps.lines() {
@@ -2449,7 +2466,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             is_held: false,
                             prefer_character_input: false,
                         };
-                        if focused_window.offer_key_before_native_view(event) {
+                        let used = focused_window.offer_key_before_native_view(event);
+                        if claims_key(true, true, true, false, used) {
                             focused_window.claim_native_key(time, key);
                         }
                     }
@@ -2550,6 +2568,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             .unwrap();
 
                         drop(state);
+                        if claims_key(false, focused_window.has_native_views(), true, false, false)
+                        {
+                            focused_window.claim_native_key(time, key);
+                        }
                         focused_window.handle_input(input);
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
@@ -3532,6 +3554,31 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn a_key_the_chrome_takes_right_after_it_takes_the_keyboard_back_is_claimed_from_the_page() {
+        let batch = [
+            (true, true, true, false, true),
+            (false, true, true, false, false),
+            (false, true, true, false, false),
+            (false, true, false, false, false),
+            (false, true, true, true, false),
+        ];
+        let claimed: Vec<bool> = batch
+            .iter()
+            .map(|&(page, pages, pressed, modifier, used)| {
+                claims_key(page, pages, pressed, modifier, used)
+            })
+            .collect();
+        assert_eq!(claimed, vec![true, true, true, false, false]);
+    }
+
+    #[test]
+    fn keys_a_page_keeps_or_a_window_without_pages_never_claim() {
+        assert!(!claims_key(true, true, true, false, false));
+        assert!(!claims_key(false, false, true, false, false));
+        assert!(!claims_key(true, true, false, false, true));
+    }
 
     #[test]
     fn one_libwayland_client_mapped_in_many_segments_counts_once() {
