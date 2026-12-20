@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ardia_state::closed::{ParkedGroup, ParkedPins, ParkedTab};
@@ -331,6 +332,29 @@ pub struct Applied {
     pub changed: bool,
 }
 
+fn chain_up(
+    parent_group: &HashMap<String, Option<String>>,
+    id: &str,
+    cache: &mut HashMap<String, Rc<Vec<String>>>,
+) -> Rc<Vec<String>> {
+    if let Some(cached) = cache.get(id) {
+        return cached.clone();
+    }
+    let mut path: Vec<String> = Vec::new();
+    let mut on_path: HashSet<String> = HashSet::new();
+    let mut at = Some(id.to_owned());
+    while let Some(cur) = at {
+        if !on_path.insert(cur.clone()) {
+            break;
+        }
+        path.push(cur);
+        at = parent_group.get(&path[path.len() - 1]).cloned().flatten();
+    }
+    let chain = Rc::new(path);
+    cache.insert(id.to_owned(), chain.clone());
+    chain
+}
+
 pub fn pinned_state(
     orig: &BrowserState,
     profile: &ProfileId,
@@ -522,18 +546,7 @@ pub fn pinned_state(
         }
         rooted.extend(path);
     }
-    let chain_up = |id: &str| -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut at = Some(id.to_owned());
-        while let Some(g) = at {
-            if out.contains(&g) {
-                break;
-            }
-            out.push(g.clone());
-            at = parent_group.get(&g).cloned().flatten();
-        }
-        out
-    };
+    let mut chains: HashMap<String, Rc<Vec<String>>> = HashMap::new();
     let look_of = |id: &str| -> Option<Look> {
         if parent_group.get(id).cloned().flatten().is_some() {
             nest_values
@@ -561,7 +574,8 @@ pub fn pinned_state(
             && let Some(g) = &pin.g
             && all.contains(g)
             && all.contains(&inner_id)
-            && chain_up(&inner_id).last() == chain_up(g).last()
+            && chain_up(&parent_group, &inner_id, &mut chains).last()
+                == chain_up(&parent_group, g, &mut chains).last()
         {
             pins.insert(
                 id,
@@ -613,7 +627,7 @@ pub fn pinned_state(
         .iter()
         .filter_map(|(id, v)| {
             let g = v.g.as_ref()?;
-            let mut chain = chain_up(g);
+            let mut chain = chain_up(&parent_group, g, &mut chains).as_ref().clone();
             chain.reverse();
             Some((
                 Slot {

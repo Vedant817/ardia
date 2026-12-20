@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ardia_browsing_core::duplicates::{DuplicateCandidate, duplicate_ids};
 
@@ -50,9 +50,7 @@ impl TabsData {
                 ..tab.clone()
             })
             .collect();
-        for tab in &archived {
-            delta.put(tab);
-        }
+        delta.put_many(&archived);
         if let Some(archive) = &mut self.archive {
             let mut merged = archived.clone();
             merged.append(archive);
@@ -223,21 +221,36 @@ impl TabsData {
         let several = group.len() > 1;
         let mut reopened = Vec::new();
         let mut selection = None;
+        let mut open_ids: HashSet<String> = self.open.iter().map(|t| t.id.clone()).collect();
+        let mut position_bits: HashSet<u64> =
+            self.open.iter().map(|t| t.position.to_bits()).collect();
+        let sorted_open = self.open.windows(2).all(|w| w[0].position <= w[1].position);
+        let mut archive_first: HashMap<String, Tab> = HashMap::new();
+        let mut archive_counts: HashMap<String, usize> = HashMap::new();
+        if let Some(archive) = &self.archive {
+            for tab in archive {
+                *archive_counts.entry(tab.id.clone()).or_insert(0) += 1;
+                archive_first
+                    .entry(tab.id.clone())
+                    .or_insert_with(|| tab.clone());
+            }
+        }
+        let had_archive = self.archive.is_some();
+        let mut consumed: HashSet<String> = HashSet::new();
+        let mut pending: Vec<Tab> = Vec::new();
         for closed in group {
-            if self.open.iter().any(|t| t.id == closed.tab.id) {
+            if open_ids.contains(&closed.tab.id) {
                 continue;
             }
-            let current = self
-                .archive
-                .iter()
-                .flatten()
-                .find(|t| t.id == closed.tab.id)
-                .cloned()
-                .unwrap_or_else(|| closed.tab.clone());
-            let clash = self
-                .open
-                .iter()
-                .any(|t| t.position.total_cmp(&closed.tab.position).is_eq());
+            let current = if consumed.contains(&closed.tab.id) {
+                closed.tab.clone()
+            } else {
+                archive_first
+                    .get(&closed.tab.id)
+                    .cloned()
+                    .unwrap_or_else(|| closed.tab.clone())
+            };
+            let clash = position_bits.contains(&closed.tab.position.to_bits());
             let end = end_position(&self.open);
             let tab = Tab {
                 archived_at_ms: None,
@@ -249,13 +262,39 @@ impl TabsData {
                 position: if clash { end } else { closed.tab.position },
                 ..current
             };
-            self.unarchive(&tab.id);
-            delta.put(&tab);
+            consumed.insert(tab.id.clone());
+            position_bits.insert(tab.position.to_bits());
+            open_ids.insert(tab.id.clone());
+            pending.push(tab.clone());
             reopened.push(tab.id.clone());
             if closed.was_selected {
                 selection = Some(tab.id.clone());
             }
-            insert_sorted(&mut self.open, tab);
+            if sorted_open {
+                let at = self.open.partition_point(|t| !(t.position > tab.position));
+                self.open.insert(at, tab);
+            } else {
+                insert_sorted(&mut self.open, tab);
+            }
+        }
+        delta.put_many(&pending);
+        if had_archive {
+            let repeats = u64::try_from(pending.len() - consumed.len()).unwrap_or(u64::MAX);
+            let subtract: u64 = consumed
+                .iter()
+                .map(|id| {
+                    u64::try_from(archive_counts.get(id).copied().unwrap_or(0).max(1))
+                        .unwrap_or(u64::MAX)
+                })
+                .sum::<u64>()
+                .saturating_add(repeats);
+            if let Some(archive) = &mut self.archive {
+                archive.retain(|t| !consumed.contains(&t.id));
+            }
+            self.archived_count = self.archived_count.saturating_sub(subtract);
+        } else {
+            let subtract = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+            self.archived_count = self.archived_count.saturating_sub(subtract);
         }
         if let Some(target) = selection.or_else(|| reopened.last().cloned()) {
             self.select(Some(&target), now, delta);

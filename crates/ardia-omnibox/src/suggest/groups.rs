@@ -16,27 +16,14 @@ pub fn matching_groups<'a, G>(
     if len == 0 {
         return Vec::new();
     }
+    let ascii_q = q.is_ascii();
     let hits = groups.filter_map(|group| {
         let (id, name, parent) = describe(group);
-        let name = name.trim().to_lowercase();
-        let rank = if name == q {
-            0
-        } else if q
-            .strip_suffix(&name)
-            .and_then(|prefix| prefix.strip_suffix(char::is_whitespace))
-            .is_some_and(|prefix| {
-                parent.is_some_and(|p| p.trim().to_lowercase() == prefix.trim_end())
-            })
-        {
-            1
-        } else if len >= 2 && name.starts_with(&q) {
-            2
-        } else if len >= 2 && name.contains(&q) {
-            3
-        } else if len >= 3 && is_subsequence(&q, &name) {
-            4
+        let name = name.trim();
+        let rank = if ascii_q && name.is_ascii() {
+            ascii_group_rank(name, &q, len, parent)?
         } else {
-            return None;
+            lowered_group_rank(name, &q, len, parent)?
         };
         let exact = rank <= 1;
         let tie = exact.then_some((parent, id));
@@ -55,6 +42,89 @@ pub fn matching_groups<'a, G>(
         .take(match_limit(len, exact, 1))
         .map(|(_, hit)| hit)
         .collect()
+}
+
+fn ascii_group_rank(name: &str, q: &str, len: usize, parent: Option<&str>) -> Option<u8> {
+    if name.eq_ignore_ascii_case(q) {
+        return Some(0);
+    }
+    if parent_qualifies_ascii(name, q, parent) {
+        return Some(1);
+    }
+    if len >= 2 && name.len() >= q.len() && name[..q.len()].eq_ignore_ascii_case(q) {
+        return Some(2);
+    }
+    if len >= 2 && contains_ascii_case_insensitive(name, q) {
+        return Some(3);
+    }
+    if len >= 3 && subsequence_ascii_case_insensitive(name, q) {
+        return Some(4);
+    }
+    None
+}
+
+fn parent_qualifies_ascii(name: &str, q: &str, parent: Option<&str>) -> bool {
+    let Some(parent) = parent else {
+        return false;
+    };
+    if name.is_empty() || q.len() < name.len() {
+        return false;
+    }
+    let split = q.len() - name.len();
+    if !q[split..].eq_ignore_ascii_case(name) {
+        return false;
+    }
+    let Some(prefix) = q[..split].strip_suffix(char::is_whitespace) else {
+        return false;
+    };
+    let target = prefix.trim_end();
+    let parent = parent.trim();
+    if parent.is_ascii() {
+        parent.eq_ignore_ascii_case(target)
+    } else {
+        parent.to_lowercase() == target
+    }
+}
+
+fn contains_ascii_case_insensitive(name: &str, q: &str) -> bool {
+    if q.is_empty() || q.len() > name.len() {
+        return false;
+    }
+    name.as_bytes()
+        .windows(q.len())
+        .any(|window| window.eq_ignore_ascii_case(q.as_bytes()))
+}
+
+fn subsequence_ascii_case_insensitive(name: &str, q: &str) -> bool {
+    let q_bytes = q.as_bytes();
+    let mut at = 0;
+    for byte in name.bytes() {
+        if at < q_bytes.len() && byte.to_ascii_lowercase() == q_bytes[at] {
+            at += 1;
+        }
+    }
+    at == q_bytes.len()
+}
+
+fn lowered_group_rank(name: &str, q: &str, len: usize, parent: Option<&str>) -> Option<u8> {
+    let name = name.to_lowercase();
+    if name == q {
+        Some(0)
+    } else if q
+        .strip_suffix(&name)
+        .and_then(|prefix| prefix.strip_suffix(char::is_whitespace))
+        .is_some_and(|prefix| parent.is_some_and(|p| p.trim().to_lowercase() == prefix.trim_end()))
+    {
+        Some(1)
+    } else if len >= 2 && name.starts_with(q) {
+        Some(2)
+    } else if len >= 2 && name.contains(q) {
+        Some(3)
+    } else if len >= 3 && is_subsequence(q, &name) {
+        Some(4)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

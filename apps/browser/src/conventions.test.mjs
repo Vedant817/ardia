@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import {
   ACCEPTED_RISK_LISTS,
   annotationSkipMarkers,
@@ -76,6 +77,9 @@ const NESTED_COMMENTS = new Set(["swift", "kotlin", "rust"]);
 const RUST_RAW_STRING = /b?r(#*)"/y;
 const C_FAMILY = new Set(["js", "swift", "c", "kotlin", "rust", "css"]);
 const REGEX_AFTER_WORDS = new Set(["return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "instanceof", "yield", "await"]);
+
+const wordCharCode = (code) => (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+const spaceCharCode = (code) => code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
 
 function scanSource(src, lang, embedded = false, codeInStrings = true) {
   const n = src.length;
@@ -195,7 +199,11 @@ function scanSource(src, lang, embedded = false, codeInStrings = true) {
       else if (c === "]") inClass = false;
       else if (c === "/" && !inClass) break;
     }
-    while (i < n && /[a-z]/.test(src[i])) i++;
+    while (i < n) {
+      const code = src.charCodeAt(i);
+      if (code < 97 || code > 122) break;
+      i++;
+    }
   };
   const code = (closer) => {
     let depth = 0;
@@ -214,7 +222,7 @@ function scanSource(src, lang, embedded = false, codeInStrings = true) {
       if (lang === "rust") {
         RUST_RAW_STRING.lastIndex = i;
         const raw = RUST_RAW_STRING.exec(src);
-        if (raw && !/[\w$]/.test(src[i - 1] ?? "")) {
+        if (raw && !wordCharCode(src.charCodeAt(i - 1))) {
           delimited(raw[0].length, `"${raw[1]}`);
           continue;
         }
@@ -252,16 +260,16 @@ function scanSource(src, lang, embedded = false, codeInStrings = true) {
         }
         continue;
       }
-      if (/[\w$]/.test(c)) {
+      if (wordCharCode(src.charCodeAt(i))) {
         const start = i;
-        while (i < n && /[\w$]/.test(src[i])) i++;
+        while (i < n && wordCharCode(src.charCodeAt(i))) i++;
         regexOk = REGEX_AFTER_WORDS.has(src.slice(start, i));
         continue;
       }
       if (closer && depth === 0 && c === closer) return;
       if (c === "(" || c === "[" || c === "{") depth++;
       else if (c === ")" || c === "]" || c === "}") depth--;
-      if (!/\s/.test(c)) regexOk = !(c === ")" || c === "]" || c === "}" || (c === ">" && src[i - 1] !== "="));
+      if (!spaceCharCode(src.charCodeAt(i))) regexOk = !(c === ")" || c === "]" || c === "}" || (c === ">" && src[i - 1] !== "="));
       i++;
     }
   };
@@ -572,7 +580,9 @@ function deadAgentDocPaths(repoRoot, docs) {
       if (UNTRACKED_DOC_PATHS.has(path)) continue;
       const existsAtRoot = existsSync(repoRoot + path);
       const existsRelative = dir !== "." && !docPath.startsWith(".agents/") && existsSync(repoRoot + posix.join(dir, path));
-      if (!existsAtRoot && !existsRelative) dead.push(`${docPath}:${line} -> ${path}`);
+      const existsViaSkillsLink =
+        path.startsWith(".claude/skills/") && existsSync(repoRoot + ".agents/skills/" + path.slice(".claude/skills/".length));
+      if (!existsAtRoot && !existsRelative && !existsViaSkillsLink) dead.push(`${docPath}:${line} -> ${path}`);
     }
   }
   return dead;
@@ -614,11 +624,43 @@ function scannedPaths(paths) {
   );
 }
 
-function workingTreeFiles() {
-  const paths = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).toString().split("\0").filter(Boolean);
-  return scannedPaths([...new Set(paths)])
-    .filter((path) => existsSync(REPO + path) && lstatSync(REPO + path).isFile())
-    .map((path) => [path, readFileSync(REPO + path, "utf8")]);
+async function workingTreeFiles() {
+  const entries = git(["ls-files", "-s", "-z", "--cached", "--others", "--exclude-standard"])
+    .toString()
+    .split("\0")
+    .filter(Boolean)
+    .map((line) => {
+      const tab = line.indexOf("\t");
+      return [line.slice(tab + 1), line.slice(0, tab).split(" ")[0]];
+    })
+    .filter(([, mode]) => mode !== "120000");
+  const wanted = new Set(scannedPaths([...new Set(entries.map(([path]) => path))]));
+  const picked = [];
+  const seen = new Set();
+  for (const [path] of entries) {
+    if (!wanted.has(path) || seen.has(path)) continue;
+    seen.add(path);
+    picked.push(path);
+  }
+  const files = new Array(picked.length);
+  let at = 0;
+  const readOne = async () => {
+    while (at < picked.length) {
+      const index = at++;
+      const path = picked[index];
+      try {
+        files[index] = [path, await readFile(REPO + path, "utf8")];
+      } catch (error) {
+        if (error.code === "ENOENT" || error.code === "EISDIR" || error.code === "ENOTDIR") {
+          files[index] = null;
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 16 }, readOne));
+  return files.filter(Boolean);
 }
 
 function committedFiles(rev, keep = () => true) {
@@ -745,7 +787,7 @@ function writeBaseline(fromHead, force) {
 const fromHead = ARGS.includes("--from-head");
 if (ARGS.includes("--expired")) {
   const markers = [];
-  findViolations(workingTreeFiles().filter(([path, src]) => ACCEPTED_RISK_LISTS.includes(path) || SKIP_HINT.test(src)), markers);
+  findViolations((await workingTreeFiles()).filter(([path, src]) => ACCEPTED_RISK_LISTS.includes(path) || SKIP_HINT.test(src)), markers);
   const failing = breaches(markers);
   const warnings = lapsed(markers, todayUtc());
   for (const warning of warnings) console.log(annotation(warning));
@@ -757,7 +799,7 @@ if (ARGS.includes("--expired")) {
 } else if (ARGS.includes("--write-baseline")) {
   writeBaseline(fromHead, ARGS.includes("--force"));
 } else if (ARGS.includes("--show")) {
-  const helpPrinters = helpPrintersOf(workingTreeFiles());
+  const helpPrinters = helpPrintersOf(await workingTreeFiles());
   for (const path of ARGS.slice(ARGS.indexOf("--show") + 1)) {
     const src = readFileSync(REPO + path, "utf8");
     const lang = languageOf(path, src);
@@ -770,7 +812,7 @@ if (ARGS.includes("--expired")) {
   }
 } else if (ARGS.includes("--report")) {
   const rev = FROM_COMMIT ?? (fromHead ? "HEAD" : null);
-  const files = rev ? committedFiles(rev, (path) => !ONLY || ONLY.has(path) || /\.sh$/.test(path)) : workingTreeFiles();
+  const files = rev ? committedFiles(rev, (path) => !ONLY || ONLY.has(path) || /\.sh$/.test(path)) : await workingTreeFiles();
   const found = sorted(findViolations(files, null, ONLY));
   report(found);
   const problems = compare(JSON.parse(repoFile(BASELINE_PATH)), found, ONLY);
@@ -1127,17 +1169,20 @@ if (ARGS.includes("--expired")) {
     assert.deepEqual(twice.map((marker) => marker.line), [1, 2]);
   });
   const scan = (() => {
-    let result = null;
+    let pending = null;
     return () => {
-      if (!result) {
-        const markers = [];
-        result = { found: findViolations(workingTreeFiles(), markers), markers };
+      if (!pending) {
+        pending = (async () => {
+          const markers = [];
+          const found = findViolations(await workingTreeFiles(), markers);
+          return { found, markers };
+        })();
       }
-      return result;
+      return pending;
     };
   })();
-  test("no .only and no date that isn't one; a skip past its date only warns", (t) => {
-    const { markers } = scan();
+  test("no .only and no date that isn't one; a skip past its date only warns", async (t) => {
+    const { markers } = await scan();
     for (const warning of lapsed(markers, todayUtc())) {
       t.diagnostic(`warning: ${warning.path}:${warning.line} ${warning.text}`);
       console.log(annotation(warning));
@@ -1167,45 +1212,41 @@ if (ARGS.includes("--expired")) {
     const run = (...args) => spawnSync(process.execPath, [posix.join(tool, CONVENTIONS_TEST), ...args], { encoding: "utf8" });
     return { base, tool, repo, run };
   };
+  let sharedScratchState = null;
+  const sharedScratch = () => {
+    if (!sharedScratchState) sharedScratchState = scratchRepos();
+    return sharedScratchState;
+  };
+  after(() => {
+    if (sharedScratchState) rmSync(sharedScratchState.base, { recursive: true, force: true });
+  });
   test("--repo reads the baseline and the manifest from that repository, for the working tree and for --from-head", () => {
-    const { base, repo, run } = scratchRepos();
-    try {
-      for (const args of [["--report", "--repo", repo], ["--report", "--from-head", "--repo", repo]]) {
-        const result = run(...args);
-        assert.equal(result.status, 0, `${args.join(" ")}: ${result.stdout.slice(-400)}${result.stderr.slice(-400)}`);
-        assert.match(result.stdout, /Matches the baseline\./);
-      }
-    } finally {
-      rmSync(base, { recursive: true, force: true });
+    const { repo, run } = sharedScratch();
+    for (const args of [["--report", "--repo", repo], ["--report", "--from-head", "--repo", repo]]) {
+      const result = run(...args);
+      assert.equal(result.status, 0, `${args.join(" ")}: ${result.stdout.slice(-400)}${result.stderr.slice(-400)}`);
+      assert.match(result.stdout, /Matches the baseline\./);
     }
   });
   test("a path after --only is a path, never a mode", () => {
-    const { base, tool, repo, run } = scratchRepos();
-    try {
-      const head = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
-      const toolBaseline = readFileSync(posix.join(tool, BASELINE_PATH), "utf8");
-      for (const mode of ["--write-baseline", "--expired", "--show"]) {
-        const result = run("--report", "--commit", head, "--repo", repo, "--only", mode, "apps/browser/src/state/hello/hello.ts");
-        assert.equal(result.status, 0, `${mode}: ${result.stdout.slice(-400)}${result.stderr.slice(-400)}`);
-        assert.match(result.stdout, /Matches the baseline\./, mode);
-        assert.equal(readFileSync(posix.join(tool, BASELINE_PATH), "utf8"), toolBaseline, mode);
-      }
-    } finally {
-      rmSync(base, { recursive: true, force: true });
+    const { tool, repo, run } = sharedScratch();
+    const head = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+    const toolBaseline = readFileSync(posix.join(tool, BASELINE_PATH), "utf8");
+    for (const mode of ["--write-baseline", "--expired", "--show"]) {
+      const result = run("--report", "--commit", head, "--repo", repo, "--only", mode, "apps/browser/src/state/hello/hello.ts");
+      assert.equal(result.status, 0, `${mode}: ${result.stdout.slice(-400)}${result.stderr.slice(-400)}`);
+      assert.match(result.stdout, /Matches the baseline\./, mode);
+      assert.equal(readFileSync(posix.join(tool, BASELINE_PATH), "utf8"), toolBaseline, mode);
     }
   });
   test("an option that takes a value refuses to run without one", () => {
-    const { base, repo, run } = scratchRepos();
-    try {
-      for (const args of [["--report", "--commit", "--only", "x"], ["--report", "--commit"], ["--report", "--repo", "--from-head"], ["--report", "--commit", "HEAD", "--repo"]]) {
-        const result = run(...args);
-        assert.equal(result.status, 2, `${args.join(" ")}: ${result.stdout.slice(-300)}`);
-        assert.match(result.stderr, /needs a value/, args.join(" "));
-      }
-      assert.equal(run("--report", "--commit", "HEAD", "--repo", repo).status, 0);
-    } finally {
-      rmSync(base, { recursive: true, force: true });
+    const { repo, run } = sharedScratch();
+    for (const args of [["--report", "--commit", "--only", "x"], ["--report", "--commit"], ["--report", "--repo", "--from-head"], ["--report", "--commit", "HEAD", "--repo"]]) {
+      const result = run(...args);
+      assert.equal(result.status, 2, `${args.join(" ")}: ${result.stdout.slice(-300)}`);
+      assert.match(result.stderr, /needs a value/, args.join(" "));
     }
+    assert.equal(run("--report", "--commit", "HEAD", "--repo", repo).status, 0);
   });
   test("a committed file whose name holds a tab is scanned under its whole name", () => {
     const { base, repo, run } = scratchRepos();
@@ -1287,9 +1328,9 @@ if (ARGS.includes("--expired")) {
     const dead = deadAgentDocPaths(REPO, agentDocFiles());
     assert.deepEqual(dead, [], `Dead repository paths in AGENTS.md / .agents/guides/*.md:\n${dead.join("\n")}`);
   });
-  test("conventions hold, except what the baseline lists", (t) => {
+  test("conventions hold, except what the baseline lists", async (t) => {
     const baseline = JSON.parse(readFileSync(REPO + BASELINE_PATH, "utf8"));
-    const { found } = scan();
+    const { found } = await scan();
     t.diagnostic(scoreboard(found));
     const problems = compare(baseline, found);
     assert.equal(

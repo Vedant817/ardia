@@ -141,6 +141,26 @@ impl Delta {
         }
     }
 
+    fn put_many(&mut self, tabs: &[Tab]) {
+        let mut positions: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (index, tab) in self.put.iter().enumerate() {
+            positions.entry(tab.id.clone()).or_insert(index);
+        }
+        for tab in tabs {
+            if tab.is_private {
+                continue;
+            }
+            match positions.get(tab.id.as_str()) {
+                Some(&index) => self.put[index].clone_from(tab),
+                None => {
+                    positions.insert(tab.id.clone(), self.put.len());
+                    self.put.push(tab.clone());
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.put.is_empty()

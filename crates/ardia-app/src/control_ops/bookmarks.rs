@@ -6,7 +6,9 @@ use ardia_state::bookmarks::{BookmarkNode, BookmarkTree, MAX_BOOKMARK_DEPTH};
 use ardia_state::{BookmarkId, BrowserState, ProfileId};
 use serde_json::{Value, json};
 
-use super::kit::{act, bad, didnt, expect, failed, no_window, now, profile_arg, refused, shown};
+use super::kit::{
+    act, bad, contains_lower, didnt, expect, failed, no_window, now, profile_arg, refused, shown,
+};
 use super::schema;
 use super::table::{SocketMethod, method};
 use crate::coordinator::AppCoordinator;
@@ -223,8 +225,8 @@ fn matches_in<'a>(
                 stack.extend(children);
             }
             if q.is_empty()
-                || n.title().to_lowercase().contains(q)
-                || matches!(n, BookmarkNode::Url { url, .. } if url.to_lowercase().contains(q))
+                || contains_lower(n.title(), q)
+                || matches!(n, BookmarkNode::Url { url, .. } if contains_lower(url, q))
             {
                 return Some(n);
             }

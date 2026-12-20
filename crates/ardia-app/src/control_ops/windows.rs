@@ -14,7 +14,7 @@ use super::targets::{
     ANY_WINDOW, LITTLE, NORMAL, Serving, container_arg, expect, openable, profile_arg, timer,
     window_of,
 };
-use crate::control_methods::{eligible_kind, eligible_tab};
+use crate::control_methods::eligible_kind;
 use crate::control_scope::PerScope;
 use crate::coordinator::{AppCoordinator, ShellEffect};
 use crate::ipc::ControlError;
@@ -35,17 +35,20 @@ static CLOSING: PerScope<HashSet<String>> = PerScope::new();
 const CONTAINER_WINDOWS_OPENED: &str = "cli_container_windows_opened";
 
 fn window_tab_count(state: &BrowserState, window: &str) -> usize {
-    state.window(window).map_or(0, |w| {
-        w.tab_ids
-            .iter()
-            .filter(|tab| {
-                state
-                    .tab(tab.as_str())
-                    .is_some_and(|t| t.window_id.as_str() == window)
-                    && eligible_tab(state, tab.as_str())
+    let Some(w) = state.window(window) else {
+        return 0;
+    };
+    if eligible_kind(state, window).is_none() {
+        return 0;
+    }
+    w.tab_ids
+        .iter()
+        .filter(|tab| {
+            state.tab(tab.as_str()).is_some_and(|t| {
+                t.window_id.as_str() == window && !t.is_incognito() && !t.live.peek
             })
-            .count()
-    })
+        })
+        .count()
 }
 
 pub fn tabs_shown_in(state: &BrowserState, window: &str) -> bool {

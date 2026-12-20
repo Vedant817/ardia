@@ -659,10 +659,31 @@ fn compact_write(id: &Value, result: &Value) -> String {
     json!({ "id": id, "result": receipt }).to_string()
 }
 
+struct CapWriter {
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for CapWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() + data.len() >= LINE_BYTE_LIMIT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "reply over the line limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn fitted_reply(reply: &Value, mutating: bool) -> String {
-    let line = reply.to_string();
-    if fits_on_line(&line) {
-        return line;
+    let mut capped = CapWriter { buf: Vec::new() };
+    if serde_json::to_writer(&mut capped, reply).is_ok() {
+        return String::from_utf8(capped.buf).expect("json writer emits utf8");
     }
     ardia_telemetry::counts::count("cli_socket_lines_shrunk");
     let id = reply.get("id").cloned().unwrap_or(Value::Null);
@@ -683,8 +704,8 @@ pub fn fitted_reply(reply: &Value, mutating: bool) -> String {
         return json!({ "id": id, "error": { "code": chars(code, 64), "message": chars(&message, 4096) } })
             .to_string();
     }
-    let result = reply.get("result").cloned().unwrap_or(Value::Null);
     if mutating {
+        let result = reply.get("result").cloned().unwrap_or(Value::Null);
         return compact_write(&id, &result);
     }
     json!({ "id": id, "error": { "code": "failed", "message": TOO_BIG } }).to_string()

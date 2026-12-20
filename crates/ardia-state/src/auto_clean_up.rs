@@ -127,16 +127,24 @@ impl LastUse<'_> {
     }
 
     fn used(&self, t: &Tab) -> Millis {
+        self.used_keyed(t, &family_key(t))
+    }
+
+    fn used_keyed(&self, t: &Tab, family: &str) -> Millis {
         self.used
             .as_ref()
-            .and_then(|m| m.get(&family_key(t)).copied())
+            .and_then(|m| m.get(family).copied())
             .unwrap_or(t.last_active_at)
     }
 
     fn restored(&self, t: &Tab) -> Millis {
+        self.restored_keyed(t, &family_key(t))
+    }
+
+    fn restored_keyed(&self, t: &Tab, family: &str) -> Millis {
         self.restored
             .as_ref()
-            .and_then(|m| m.get(&family_key(t)).copied())
+            .and_then(|m| m.get(family).copied())
             .unwrap_or_else(|| t.restored_at.unwrap_or(0))
     }
 
@@ -145,10 +153,11 @@ impl LastUse<'_> {
     }
 
     fn last_used(&self, t: &Tab) -> Millis {
-        self.used(t)
+        let family = family_key(t);
+        self.used_keyed(t, &family)
             .max(self.deselected.of(t.id.as_str()))
-            .max(self.deselected.of(&family_key(t)))
-            .max(self.restored(t))
+            .max(self.deselected.of(&family))
+            .max(self.restored_keyed(t, &family))
     }
 }
 
@@ -337,7 +346,7 @@ fn hidden_candidates(
         .iter()
         .flat_map(|profile| candidates_with(s, window, inactive_for, now, Some(profile), false))
         .collect();
-    ids.sort_by_key(|id| s.tabs.get(id).map_or(0, |t| last.last_used(t)));
+    ids.sort_by_cached_key(|id| s.tabs.get(id).map_or(0, |t| last.last_used(t)));
     ids
 }
 
@@ -356,7 +365,7 @@ pub fn hidden_sweep_limits(
                 .filter_map(|id| s.tabs.get(&id).map(|t| (window.clone(), t.as_ref())))
         })
         .collect();
-    queue.sort_by_key(|(_, t)| last.last_used(t));
+    queue.sort_by_cached_key(|(_, t)| last.last_used(t));
     let mut room: HashMap<String, usize> = HashMap::new();
     let mut limits: Vec<(WindowId, usize)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();

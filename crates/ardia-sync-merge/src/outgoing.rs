@@ -173,7 +173,7 @@ enum Found {
 struct LandedLog {
     id: String,
     bytes: u64,
-    stamps: HashSet<(String, Hlc)>,
+    stamps: HashMap<String, HashSet<Hlc>>,
 }
 
 struct LandedSnapshot {
@@ -183,7 +183,7 @@ struct LandedSnapshot {
 
 struct OutgoingLookup {
     removed: bool,
-    logs: HashMap<(String, u64), LandedLog>,
+    logs: HashMap<String, HashMap<u64, LandedLog>>,
     snapshots: Vec<LandedSnapshot>,
     inspected: IndexSet<String>,
     read: bool,
@@ -219,12 +219,20 @@ impl OutgoingLookup {
     }
 
     fn matching(&self, file: &LogFile) -> Option<Landed> {
-        if let Some(log) = self.logs.get(&(file.device.clone(), file.seq)) {
+        if let Some(log) = self
+            .logs
+            .get(&file.device)
+            .and_then(|by_seq| by_seq.get(&file.seq))
+        {
             return Some(Landed::sorted(
                 Some(log.id.clone()),
                 log.bytes,
                 file,
-                |op| log.stamps.contains(&(op.k.clone(), op.h.clone())),
+                |op| {
+                    log.stamps
+                        .get(&op.k)
+                        .is_some_and(|stamps| stamps.contains(&op.h))
+                },
             ));
         }
         let covering: Vec<&LandedSnapshot> = self
@@ -318,12 +326,15 @@ impl OutgoingLookup {
                     let carries = journal
                         .iter()
                         .any(|batch| batch.device == log.device && batch.seq == log.seq);
-                    self.logs.insert(
-                        (log.device, log.seq),
+                    self.logs.entry(log.device.clone()).or_default().insert(
+                        log.seq,
                         LandedLog {
                             id: id.clone(),
                             bytes: utf16_len(payload),
-                            stamps: log.ops.into_iter().map(|op| (op.k, op.h)).collect(),
+                            stamps: log.ops.into_iter().fold(HashMap::new(), |mut stamps, op| {
+                                stamps.entry(op.k).or_default().insert(op.h);
+                                stamps
+                            }),
                         },
                     );
                     carries

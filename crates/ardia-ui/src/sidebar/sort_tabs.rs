@@ -134,22 +134,26 @@ fn entries_of(state: &BrowserState, target: &SortTarget) -> Option<Vec<Entry>> {
     }
 }
 
-fn in_window_order(state: &BrowserState, window: &WindowId, ids: Vec<TabId>) -> Vec<TabId> {
-    let wanted: HashSet<TabId> = ids.into_iter().collect();
-    state
-        .window(window.as_str())
-        .map(|w| {
-            w.tab_ids
-                .iter()
-                .filter(|t| wanted.contains(*t))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+fn window_index(state: &BrowserState, window: &WindowId) -> HashMap<TabId, usize> {
+    let mut index: HashMap<TabId, usize> = HashMap::new();
+    if let Some(w) = state.window(window.as_str()) {
+        for (at, tab_id) in w.tab_ids.iter().enumerate() {
+            index.entry(tab_id.clone()).or_insert(at);
+        }
+    }
+    index
 }
 
-fn collate(a: &str, b: &str) -> Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase())
+fn entry_tabs_in_window_order(entry: &Entry, index: &HashMap<TabId, usize>) -> Vec<TabId> {
+    let mut seen: HashSet<TabId> = HashSet::new();
+    let mut tabs: Vec<TabId> = Vec::new();
+    for id in entry.tab_ids() {
+        if index.contains_key(&id) && seen.insert(id.clone()) {
+            tabs.push(id);
+        }
+    }
+    tabs.sort_by_cached_key(|id| index.get(id).copied().unwrap_or(usize::MAX));
+    tabs
 }
 
 struct Keyed {
@@ -160,23 +164,30 @@ struct Keyed {
 
 fn sorted_slots(
     state: &BrowserState,
-    window: &WindowId,
     entries: &[Entry],
     key: SortKey,
+    index: &HashMap<TabId, usize>,
 ) -> Vec<usize> {
     let mut keyed: Vec<Keyed> = entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| sorts(entry))
         .map(|(at, entry)| {
-            let first = in_window_order(state, window, entry.tab_ids())
-                .into_iter()
-                .next();
+            let ids = entry.tab_ids();
+            let first = ids
+                .iter()
+                .filter_map(|id| index.get(id).map(|position| (*position, id)))
+                .min_by_key(|(position, _)| *position)
+                .map(|(_, id)| id);
             let tab = first.and_then(|id| state.tab(id.as_str()));
             Keyed {
                 at,
-                site: tab.map(|t| site_key(t.pin_home())).unwrap_or_default(),
-                title: tab.map(|t| t.display_title()).unwrap_or_default(),
+                site: tab
+                    .map(|t| site_key(t.pin_home()).to_lowercase())
+                    .unwrap_or_default(),
+                title: tab
+                    .map(|t| t.display_title().to_lowercase())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -186,11 +197,11 @@ fn sorted_slots(
                 .site
                 .is_empty()
                 .cmp(&z.site.is_empty())
-                .then_with(|| collate(&a.site, &z.site)),
+                .then_with(|| a.site.cmp(&z.site)),
             SortKey::Title => Ordering::Equal,
         };
         by_site
-            .then_with(|| collate(&a.title, &z.title))
+            .then_with(|| a.title.cmp(&z.title))
             .then_with(|| a.at.cmp(&z.at))
     });
     let mut next = keyed.into_iter();
@@ -208,10 +219,9 @@ fn sorted_slots(
 }
 
 fn tab_arrangement(
-    state: &BrowserState,
-    window: &WindowId,
     entries: &[Entry],
     slots: &[usize],
+    index: &HashMap<TabId, usize>,
 ) -> (Vec<TabId>, Vec<TabId>) {
     let mut order = Vec::new();
     let mut moved = Vec::new();
@@ -219,7 +229,7 @@ fn tab_arrangement(
         let Some(entry) = entries.get(from) else {
             continue;
         };
-        let tabs = in_window_order(state, window, entry.tab_ids());
+        let tabs = entry_tabs_in_window_order(entry, index);
         if at != from && sorts(entry) {
             moved.extend(tabs.iter().cloned());
         }
@@ -237,7 +247,8 @@ pub fn sort_plan(state: &BrowserState, target: &SortTarget, key: SortKey) -> Opt
     if entries.iter().filter(|e| sorts(e)).count() < 2 {
         return None;
     }
-    let slots = sorted_slots(state, &target.window, &entries, key);
+    let index = window_index(state, &target.window);
+    let slots = sorted_slots(state, &entries, key, &index);
     if slots.iter().enumerate().all(|(at, from)| at == *from) {
         return None;
     }
@@ -248,7 +259,7 @@ pub fn sort_plan(state: &BrowserState, target: &SortTarget, key: SortKey) -> Opt
         .filter(|e| sorts(e))
         .map(|e| e.tab_ids().len())
         .sum();
-    let (order, moved) = tab_arrangement(state, &target.window, &entries, &slots);
+    let (order, moved) = tab_arrangement(&entries, &slots, &index);
     Some(SortPlan {
         order,
         moved,
@@ -262,7 +273,15 @@ pub fn sort_plan(state: &BrowserState, target: &SortTarget, key: SortKey) -> Opt
 }
 
 pub fn can_sort(state: &BrowserState, target: &SortTarget, key: SortKey) -> bool {
-    sort_plan(state, target, key).is_some()
+    let Some(entries) = entries_of(state, target) else {
+        return false;
+    };
+    if entries.iter().filter(|e| sorts(e)).count() < 2 {
+        return false;
+    }
+    let index = window_index(state, &target.window);
+    let slots = sorted_slots(state, &entries, key, &index);
+    slots.iter().enumerate().any(|(at, from)| at != *from)
 }
 
 fn undo_arrangement(state: &BrowserState, sorted: &Sorted) -> Option<(Vec<TabId>, Vec<TabId>)> {
@@ -277,6 +296,10 @@ fn undo_arrangement(state: &BrowserState, sorted: &Sorted) -> Option<(Vec<TabId>
         return None;
     }
     let mut next = back.into_iter();
+    let mut positions: HashMap<&String, usize> = HashMap::new();
+    for (at, entry) in now.iter().enumerate() {
+        positions.entry(entry).or_insert(at);
+    }
     let slots: Vec<usize> = now
         .iter()
         .map(|entry| {
@@ -285,15 +308,11 @@ fn undo_arrangement(state: &BrowserState, sorted: &Sorted) -> Option<(Vec<TabId>
             } else {
                 entry
             };
-            now.iter().position(|e| e == wanted).unwrap_or(0)
+            positions.get(wanted).copied().unwrap_or(0)
         })
         .collect();
-    Some(tab_arrangement(
-        state,
-        &sorted.target.window,
-        &entries,
-        &slots,
-    ))
+    let index = window_index(state, &sorted.target.window);
+    Some(tab_arrangement(&entries, &slots, &index))
 }
 
 pub fn can_undo_sort(state: &BrowserState, sorted: &Sorted) -> bool {

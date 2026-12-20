@@ -428,22 +428,57 @@ function resolveDiffRefs(range, cwd) {
   return { beforeRef: range, afterRef: null };
 }
 
+function readGitBlobs(ref, paths, cwd) {
+  const wanted = paths.filter(Boolean);
+  if (!ref || ref.startsWith("-") || !wanted.length || wanted.some((filePath) => filePath.includes("\n"))) {
+    return new Map(wanted.map((filePath) => [filePath, null]));
+  }
+  try {
+    const batch = execFileSync("git", ["cat-file", "--batch"], {
+      cwd,
+      input: wanted.map((filePath) => `${ref}:${filePath}`).join("\n") + "\n",
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    const contents = new Map();
+    let at = 0;
+    for (const filePath of wanted) {
+      const headerEnd = batch.indexOf(10, at);
+      const header = batch.toString("utf8", at, headerEnd);
+      if (header.endsWith(" missing")) {
+        contents.set(filePath, null);
+        at = headerEnd + 1;
+        continue;
+      }
+      const size = Number(header.split(" ")[2]);
+      contents.set(filePath, batch.toString("utf8", headerEnd + 1, headerEnd + 1 + size));
+      at = headerEnd + 1 + size + 1;
+    }
+    return contents;
+  } catch {
+    return new Map(wanted.map((filePath) => [filePath, readGitBlob(ref, filePath, cwd)]));
+  }
+}
+
 function attachGitContents(files, range, cwd = process.cwd()) {
   const { beforeRef, afterRef } = resolveDiffRefs(range, cwd);
+  const qualifying = files.filter((file) => isDesktopUiSurfaceFile(file.filename) && typeof file.patch === "string");
+  const afterContents = afterRef ? readGitBlobs(afterRef, qualifying.map((file) => file.filename), cwd) : null;
+  const beforeContents = readGitBlobs(beforeRef, qualifying.map((file) => file.oldFilename || file.filename), cwd);
+  const qualifyingSet = new Set(qualifying);
   return files.map((file) => {
-    if (!isDesktopUiSurfaceFile(file.filename) || typeof file.patch !== "string") return file;
+    if (!qualifyingSet.has(file)) return file;
     const enriched = { ...file };
     if (afterRef) {
-      const content = readGitBlob(afterRef, file.filename, cwd);
-      if (content !== null) enriched.content = content;
+      const content = afterContents.get(file.filename);
+      if (content !== null && content !== undefined) enriched.content = content;
     } else {
       try {
         enriched.content = fs.readFileSync(path.join(cwd, file.filename), "utf8");
       } catch {
       }
     }
-    const beforeContent = readGitBlob(beforeRef, file.oldFilename || file.filename, cwd);
-    if (beforeContent !== null) enriched.beforeContent = beforeContent;
+    const beforeContent = beforeContents.get(file.oldFilename || file.filename);
+    if (beforeContent !== null && beforeContent !== undefined) enriched.beforeContent = beforeContent;
     return enriched;
   });
 }

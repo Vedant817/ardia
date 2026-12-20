@@ -101,55 +101,48 @@ fn is_separator(word: &str) -> bool {
             .all(|c| matches!(c, '-' | '–' | '—' | '|' | '·' | ':' | '•' | '»' | '/'))
 }
 
-fn same_word(a: &str, b: &str) -> bool {
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .eq(b.chars().flat_map(char::to_lowercase))
-}
-
-fn trim_separators<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+fn trimmed_range<T: AsRef<str>>(words: &[T]) -> (usize, usize) {
     let mut start = 0;
     let mut end = words.len();
-    while start < end && is_separator(words[start]) {
+    while start < end && is_separator(words[start].as_ref()) {
         start += 1;
     }
-    while end > start && is_separator(words[end - 1]) {
+    while end > start && is_separator(words[end - 1].as_ref()) {
         end -= 1;
     }
+    (start, end)
+}
+
+fn trim_separators<'a, T: AsRef<str>>(words: &'a [T]) -> &'a [T] {
+    let (start, end) = trimmed_range(words);
     &words[start..end]
 }
 
-fn common_tail(lists: &[Vec<&str>]) -> usize {
+fn common_tail(lists: &[Vec<String>]) -> usize {
     let mut n = 0;
     loop {
         let mut at = lists
             .iter()
-            .map(|l| l.len().checked_sub(1 + n).map(|i| l[i]));
+            .map(|l| l.len().checked_sub(1 + n).map(|i| &l[i]));
         let Some(Some(first)) = at.next() else {
             return n;
         };
-        if !at.all(|w| w.is_some_and(|w| same_word(w, first))) {
+        if !at.all(|w| w.is_some_and(|w| w == first)) {
             return n;
         }
         n += 1;
     }
 }
 
-fn shared_lead(a: &[&str], b: &[&str]) -> usize {
-    a.iter()
-        .zip(b.iter())
-        .take_while(|(x, y)| same_word(x, y))
-        .count()
+fn shared_lead(a: &[String], b: &[String]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 const COLLISION_ROUNDS: usize = 3;
 
-fn compare_words(a: &[&str], b: &[&str]) -> std::cmp::Ordering {
+fn compare_words(a: &[String], b: &[String]) -> std::cmp::Ordering {
     for (x, y) in a.iter().zip(b.iter()) {
-        let order = x
-            .chars()
-            .flat_map(char::to_lowercase)
-            .cmp(y.chars().flat_map(char::to_lowercase));
+        let order = x.cmp(y);
         if order != std::cmp::Ordering::Equal {
             return order;
         }
@@ -157,7 +150,7 @@ fn compare_words(a: &[&str], b: &[&str]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-fn longest_leads(bodies: &[&[&str]]) -> Vec<usize> {
+fn longest_leads(bodies: &[&[String]]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..bodies.len()).collect();
     order.sort_by(|a, b| compare_words(bodies[*a], bodies[*b]));
     let mut runs: Vec<Vec<usize>> = Vec::new();
@@ -183,24 +176,25 @@ fn longest_leads(bodies: &[&[&str]]) -> Vec<usize> {
     leads
 }
 
-fn short_of(body: &[&str], lead: usize) -> String {
+fn short_of<T: AsRef<str>>(body: &[T], lead: usize) -> String {
     let rest = if lead < body.len() {
         trim_separators(&body[lead..])
     } else {
         body
     };
-    if rest.is_empty() { body } else { rest }.join(" ")
+    let words: Vec<&str> = (if rest.is_empty() { body } else { rest })
+        .iter()
+        .map(|word| word.as_ref())
+        .collect();
+    words.join(" ")
 }
 
-fn keep_distinct(bodies: &[&[&str]], leads: Vec<usize>) -> Vec<usize> {
+fn keep_distinct(bodies: &[&[String]], leads: Vec<usize>) -> Vec<usize> {
     let mut out = leads;
     for round in 0..=COLLISION_ROUNDS {
         let mut by_short: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, body) in bodies.iter().enumerate() {
-            by_short
-                .entry(short_of(body, out[i]).to_lowercase())
-                .or_default()
-                .push(i);
+            by_short.entry(short_of(body, out[i])).or_default().push(i);
         }
         let mut changed = false;
         for ids in by_short.values() {
@@ -254,18 +248,23 @@ pub fn same_site_titles(tabs: &[SiteTitle]) -> HashMap<TabId, String> {
             .iter()
             .map(|t| t.title.split_whitespace().collect())
             .collect();
-        let tail = common_tail(&lists);
-        let bodies: Vec<&[&str]> = lists
+        let lowered_lists: Vec<Vec<String>> = lists
             .iter()
-            .map(|l| {
-                if tail < l.len() {
-                    trim_separators(&l[..l.len() - tail])
-                } else {
-                    &l[..]
-                }
-            })
+            .map(|l| l.iter().map(|w| w.to_lowercase()).collect())
             .collect();
-        let leads = keep_distinct(&bodies, longest_leads(&bodies));
+        let tail = common_tail(&lowered_lists);
+        let mut bodies: Vec<&[&str]> = Vec::with_capacity(lists.len());
+        let mut lowered_bodies: Vec<&[String]> = Vec::with_capacity(lists.len());
+        for (list, lowered_list) in lists.iter().zip(&lowered_lists) {
+            let (start, end) = if tail < list.len() {
+                trimmed_range(&list[..list.len() - tail])
+            } else {
+                (0, list.len())
+            };
+            bodies.push(&list[start..end]);
+            lowered_bodies.push(&lowered_list[start..end]);
+        }
+        let leads = keep_distinct(&lowered_bodies, longest_leads(&lowered_bodies));
         for (i, body) in bodies.iter().enumerate() {
             let short = short_of(body, leads[i]);
             if !short.is_empty() && short != group[i].title.trim() {

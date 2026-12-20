@@ -28,11 +28,16 @@ fn ordered(a: &Rule, b: &Rule) -> std::cmp::Ordering {
         .then(a.order.cmp(&b.order))
 }
 
-fn header(text: &str) -> Vec<Option<i64>> {
-    text.split('.')
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse::<i64>().ok())
-        .collect()
+fn header_fields(text: &str) -> (Option<i64>, Option<i64>, Option<i64>, usize) {
+    let mut fields = [None, None, None];
+    let mut count = 0usize;
+    for part in text.split('.').filter(|part| !part.is_empty()) {
+        if count < 3 {
+            fields[count] = part.parse::<i64>().ok();
+        }
+        count += 1;
+    }
+    (fields[0], fields[1], fields[2], count)
 }
 
 pub fn lists(texts: &[String], user: &[NetworkRule]) -> Vec<String> {
@@ -53,15 +58,13 @@ pub fn lists(texts: &[String], user: &[NetworkRule]) -> Vec<String> {
             if tab < start {
                 continue;
             }
-            let fields = header(&line[start..tab]);
-            let priority = fields.first().copied().flatten().unwrap_or(1);
+            let (first, second, third, count) = header_fields(&line[start..tab]);
+            let priority = first.unwrap_or(1);
             let json = &line[tab + 1..];
             order += 1;
             match tag {
                 'p' => {
-                    let (Some(Some(set)), Some(Some(rank)), 3) =
-                        (fields.get(1).copied(), fields.get(2).copied(), fields.len())
-                    else {
+                    let (Some(set), Some(rank), 3) = (second, third, count) else {
                         continue;
                     };
                     groups.entry(set).or_default().push(Rule {
@@ -106,6 +109,7 @@ pub fn lists(texts: &[String], user: &[NetworkRule]) -> Vec<String> {
             blocks.push(made);
         }
     }
+    allows.sort_by(ordered);
     let allowed_weight: usize = allows.iter().map(|rule| rule.weight).sum();
     let budget = RULE_BUDGET
         .saturating_sub(allowed_weight)
@@ -117,11 +121,39 @@ pub fn lists(texts: &[String], user: &[NetworkRule]) -> Vec<String> {
         let mut chunk: Vec<Rule> = Vec::new();
         let mut weight = 0usize;
         let flush = |chunk: &mut Vec<Rule>, out: &mut Vec<String>| {
-            let mut parts: Vec<Rule> = chunk.drain(..).chain(allows.iter().cloned()).collect();
-            parts.sort_by(ordered);
-            let mut joined: Vec<&str> = parts.iter().map(|rule| rule.json).collect();
-            joined.push(IGNORE_TOP_DOCUMENTS);
-            out.push(format!("[{}]", joined.join(",")));
+            let chunk = std::mem::take(chunk);
+            let mut capacity = IGNORE_TOP_DOCUMENTS.len() + 2;
+            for rule in chunk.iter().chain(allows.iter()) {
+                capacity += rule.json.len() + 1;
+            }
+            let mut text = String::with_capacity(capacity);
+            text.push('[');
+            let (mut i, mut j, mut first) = (0usize, 0usize, true);
+            while i < chunk.len() || j < allows.len() {
+                let take_chunk = j >= allows.len()
+                    || (i < chunk.len()
+                        && ordered(&chunk[i], &allows[j]) != std::cmp::Ordering::Greater);
+                let rule = if take_chunk {
+                    let rule = &chunk[i];
+                    i += 1;
+                    rule
+                } else {
+                    let rule = &allows[j];
+                    j += 1;
+                    rule
+                };
+                if !first {
+                    text.push(',');
+                }
+                first = false;
+                text.push_str(rule.json);
+            }
+            if !first {
+                text.push(',');
+            }
+            text.push_str(IGNORE_TOP_DOCUMENTS);
+            text.push(']');
+            out.push(text);
         };
         for rule in rules {
             if !chunk.is_empty() && weight + rule.weight > budget {
@@ -140,20 +172,39 @@ pub fn lists(texts: &[String], user: &[NetworkRule]) -> Vec<String> {
     }
     pack(std::mem::take(&mut blocks));
     for slice in cosmetic.chunks(RULE_BUDGET) {
-        out.push(format!("[{}]", slice.join(",")));
+        let mut capacity = 2usize;
+        for part in slice {
+            capacity += part.len() + 1;
+        }
+        let mut text = String::with_capacity(capacity);
+        text.push('[');
+        for (index, part) in slice.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(part);
+        }
+        text.push(']');
+        out.push(text);
     }
     out
 }
 
 pub fn list_of(rules: &[NetworkRule]) -> String {
-    format!(
-        "[{}]",
-        rules
-            .iter()
-            .map(|rule| rule.json.as_str())
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+    let mut capacity = 2usize;
+    for rule in rules {
+        capacity += rule.json.len() + 1;
+    }
+    let mut text = String::with_capacity(capacity);
+    text.push('[');
+    for (index, rule) in rules.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        text.push_str(&rule.json);
+    }
+    text.push(']');
+    text
 }
 
 #[cfg(test)]

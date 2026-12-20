@@ -13,11 +13,11 @@ impl Tx<'_> {
                 .get(id)
                 .map_or(2, |t| section_rank(t, &index.pinned))
         };
-        if !ordered
-            .windows(2)
-            .all(|pair| rank(&pair[0]) <= rank(&pair[1]))
-        {
-            ordered.sort_by_key(rank);
+        let ranks: Vec<u8> = ordered.iter().map(|id| rank(id)).collect();
+        if !ranks.windows(2).all(|pair| pair[0] <= pair[1]) {
+            let mut paired: Vec<(u8, TabId)> = ranks.into_iter().zip(ordered).collect();
+            paired.sort_by_key(|(rank, _)| *rank);
+            ordered = paired.into_iter().map(|(_, id)| id).collect();
         }
         let placed = groups::place_groups(ordered, &self.s.groups, window);
         let placed = self.splits_contiguous(placed, &index);

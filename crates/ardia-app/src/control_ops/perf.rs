@@ -7,7 +7,9 @@ use super::devtools_inspect::{Inspection, SESSION_ENDED};
 use super::kit::{bad, failed, or_done, refused};
 use super::table::{Done, SocketMethod, method};
 use super::targets::{Serving, tab_of, timer};
-use super::trace::{MAX_TRACE_EVENTS, analyze_trace, overall_rating, trace_events_of};
+use super::trace::{
+    MAX_TRACE_EVENTS, analyze_events, analyze_trace, overall_rating, trace_events_of,
+};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
@@ -64,6 +66,16 @@ fn timed(input: &Value) -> Value {
     result
 }
 
+fn timed_events(raw: &[Value], truncated: bool) -> Value {
+    let started = Instant::now();
+    let result = analyze_events(raw, truncated);
+    count(
+        "cli_devtools_trace_analysis_ms",
+        started.elapsed().as_millis() as u64,
+    );
+    result
+}
+
 fn only(mut result: Value, insight: Option<&Value>) -> Value {
     if let Some(wanted) = insight.and_then(Value::as_str)
         && let Some(list) = result["insights"].as_array_mut()
@@ -93,7 +105,7 @@ fn perf_insight(_: &AppCoordinator, _: u64, params: &Value) -> Result<Value, Con
             "trace must be a list of trace events or an object with traceEvents.",
         ));
     }
-    let result = timed(&Value::Array(events));
+    let result = timed_events(events, truncated);
     Ok(Value::Object(finish(
         result,
         truncated,
@@ -473,7 +485,7 @@ mod tests {
             );
         }
         Ok(Value::Object(finish(
-            analyze_trace(&Value::Array(events)),
+            analyze_events(events, truncated),
             truncated,
             params.get("insight"),
         )))

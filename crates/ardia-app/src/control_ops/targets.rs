@@ -120,10 +120,11 @@ pub fn container_arg(
     if let Some(found) = owner.containers.iter().find(|c| c.id.as_str() == asked) {
         return Ok(Some(found.id.clone()));
     }
+    let asked_lower = asked.to_lowercase();
     let named: Vec<&ContainerId> = owner
         .containers
         .iter()
-        .filter(|c| c.name.trim().to_lowercase() == asked.to_lowercase())
+        .filter(|c| c.name.trim().to_lowercase() == asked_lower)
         .map(|c| &c.id)
         .collect();
     match named[..] {
@@ -206,12 +207,44 @@ pub fn timer(after: Duration) -> futures::channel::oneshot::Receiver<()> {
 
 pub const PAGE_BYTE_BUDGET: usize = 512 * 1024;
 
+fn string_encoded_len(text: &str) -> usize {
+    let mut len = 2;
+    for c in text.chars() {
+        len += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+            c if c < ' ' => 6,
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+fn json_encoded_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(number) => number.to_string().len(),
+        Value::String(text) => string_encoded_len(text),
+        Value::Array(items) => {
+            2 + items.iter().map(json_encoded_len).sum::<usize>() + items.len().saturating_sub(1)
+        }
+        Value::Object(fields) => {
+            2 + fields.len().saturating_sub(1)
+                + fields
+                    .iter()
+                    .map(|(key, value)| string_encoded_len(key) + 1 + json_encoded_len(value))
+                    .sum::<usize>()
+        }
+    }
+}
+
 pub fn within_budget(rows: Vec<Value>) -> Vec<Value> {
     let mut items = Vec::new();
     let mut bytes = 0;
     for row in rows {
         let fitted = crate::control_events::clipped_row(row);
-        let size = fitted.to_string().len() + 1;
+        let size = json_encoded_len(&fitted) + 1;
         if !items.is_empty() && bytes + size > PAGE_BYTE_BUDGET {
             break;
         }

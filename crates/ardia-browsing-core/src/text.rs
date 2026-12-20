@@ -4,6 +4,9 @@ use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 
 #[must_use]
 pub fn fold_diacritics(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let categories = CodePointMapData::<GeneralCategory>::new();
     DecomposingNormalizerBorrowed::new_nfd()
         .normalize(text)

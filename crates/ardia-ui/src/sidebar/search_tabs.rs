@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use crate::scale::px;
-use ardia_state::group_panel::fuzzy_score;
+use ardia_state::group_panel::FuzzyQuery;
 use ardia_state::groups::GroupColor;
 use ardia_state::omnibox::url::{display_url, host_of};
 use ardia_state::tabs::Tab;
@@ -182,22 +182,20 @@ pub fn candidates(state: &BrowserState, window: &str) -> (Vec<Row>, Vec<Row>) {
     (open, closed.into_iter().map(|(_, row)| row).collect())
 }
 
-fn row_score(query: &str, row: &Row) -> f64 {
-    fuzzy_score(query, &row.title)
-        .max(fuzzy_score(query, &host_of(&row.url)) * 0.9)
-        .max(fuzzy_score(query, &row.url) * 0.6)
-}
-
 pub fn rank(query: &str, rows: Vec<Row>) -> Vec<Row> {
     rank_slice(query, &rows, None)
 }
 
 fn rank_slice(query: &str, rows: &[Row], limit: Option<usize>) -> Vec<Row> {
+    let prepared = FuzzyQuery::new(query);
     let mut scored: Vec<(f64, usize)> = rows
         .iter()
         .enumerate()
         .filter_map(|(order, row)| {
-            let score = row_score(query, row);
+            let score = prepared
+                .score_text(&row.title)
+                .max(prepared.score(&host_of(&row.url)) * 0.9)
+                .max(prepared.score_text(&row.url) * 0.6);
             (score > 0.0).then_some((score, order))
         })
         .collect();

@@ -1361,10 +1361,6 @@ fn finds(candidate: &str, word: &str) -> bool {
         || (word.chars().any(crate::i18n::is_cjk) && candidate.contains(word))
 }
 
-fn starts_a_word(text: &str, word: &str) -> bool {
-    words(text).any(|candidate| finds(&candidate, word))
-}
-
 fn shown_forms(english: &'static str) -> [&'static str; 2] {
     [english, crate::i18n::t(english)]
 }
@@ -1389,11 +1385,18 @@ pub fn tier(row: &Row, query: &str) -> Option<u8> {
         return None;
     }
     let fields = row_fields(row);
+    let grouped: Vec<[Vec<String>; 2]> = fields
+        .iter()
+        .map(|forms| forms.map(|field| words(field).collect()))
+        .collect();
     let mut best = 0u8;
     for word in &wanted {
-        let at = fields
-            .iter()
-            .position(|forms| forms.iter().any(|field| starts_a_word(field, word)))?;
+        let at = grouped.iter().position(|forms| {
+            forms
+                .iter()
+                .flatten()
+                .any(|candidate| finds(candidate, word))
+        })?;
         best = best.max(at as u8);
     }
     Some(best)
@@ -1459,18 +1462,33 @@ pub fn keyword_note(row: &Row, query: &str) -> Option<(String, Vec<std::ops::Ran
     }
     let [title, section, pane, _, _] = row_fields(row);
     let shown: Vec<&str> = [title, section, pane].into_iter().flatten().collect();
-    let covered = wanted
+    let shown_words: Vec<Vec<String>> = shown.iter().map(|field| words(field).collect()).collect();
+    let covered_by_shown = |word: &str| {
+        shown_words
+            .iter()
+            .flatten()
+            .any(|candidate| finds(candidate, word))
+    };
+    let uncovered: Vec<&String> = wanted
         .iter()
-        .all(|word| shown.iter().any(|field| starts_a_word(field, word)));
-    if covered {
+        .filter(|word| !covered_by_shown(word))
+        .collect();
+    if uncovered.is_empty() {
         return None;
     }
     let phrases = crate::settings::keyword_phrases::phrases(row.id)?;
-    let phrase = phrases.iter().find(|phrase| {
-        wanted.iter().any(|word| {
-            !shown.iter().any(|field| starts_a_word(field, word)) && starts_a_word(phrase, word)
-        })
-    })?;
+    let mut chosen = None;
+    for phrase in phrases {
+        let phrase_words: Vec<String> = words(phrase).collect();
+        if uncovered
+            .iter()
+            .any(|word| phrase_words.iter().any(|candidate| finds(candidate, word)))
+        {
+            chosen = Some(*phrase);
+            break;
+        }
+    }
+    let phrase = chosen?;
     let ranges = match_ranges(phrase, query);
     let prefix = crate::i18n::t("Also called \u{201c}");
     let shift = prefix.len();

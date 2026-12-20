@@ -2,13 +2,12 @@ use ardia_engine::services::{DownloadCommand, Services};
 use ardia_state::BrowserState;
 use ardia_state::actions::Action;
 use ardia_state::downloads::{
-    Download, DownloadState, download_belongs_to, download_engine_profile, download_session,
+    Download, DownloadState, download_engine_profile, download_folder_is, download_session,
+    expected_download_folder,
 };
 use serde_json::{Value, json};
 
-use super::kit::{
-    bad, didnt, failed, later, no_window, now, or_done, page, profile_arg, refused, shown,
-};
+use super::kit::{bad, didnt, failed, later, no_window, now, or_done, profile_arg, refused, shown};
 use super::schema;
 use super::table::{Done, SocketMethod, method};
 use crate::coordinator::AppCoordinator;
@@ -47,12 +46,11 @@ fn row(d: &Download) -> Value {
     row
 }
 
-fn own_downloads(s: &BrowserState) -> Vec<Download> {
+fn own_downloads(s: &BrowserState) -> Vec<&Download> {
     s.downloads
         .items()
         .iter()
         .filter(|d| download_session(s, d).is_none())
-        .cloned()
         .collect()
 }
 
@@ -60,6 +58,7 @@ fn download_of(s: &BrowserState, value: Option<&Value>) -> Result<Download, Cont
     own_downloads(s)
         .into_iter()
         .find(|d| value.and_then(Value::as_str) == Some(d.id.as_str()))
+        .cloned()
         .ok_or_else(|| no_window(format!("There's no download {}.", shown(value))))
 }
 
@@ -75,25 +74,41 @@ fn list(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
         Some(_) => {
             let profile = profile_arg(&s, p.get("profile"))?;
             let dir = c.service_profile_dir(&profile);
-            Some((profile, dir))
+            let expected = expected_download_folder(&s, &profile);
+            Some((dir, expected))
         }
         None => None,
     };
     let wanted = p.get("state").and_then(Value::as_str);
-    let rows = own_downloads(&s)
-        .iter()
-        .filter(|d| {
-            wanted_profile.as_ref().is_none_or(|(profile, dir)| {
-                download_belongs_to(&s, d, profile)
-                    || dir
-                        .as_deref()
-                        .is_some_and(|dir| d.profile.as_deref() == Some(dir))
-            })
-        })
-        .filter(|d| wanted.is_none_or(|w| state_name(d) == w))
-        .map(row)
-        .collect();
-    Ok(page(rows, p))
+    let offset = p.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let window = offset..offset.saturating_add(limit);
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    for d in own_downloads(&s) {
+        let profile_ok = wanted_profile.as_ref().is_none_or(|(dir, expected)| {
+            expected
+                .as_deref()
+                .is_some_and(|folder| download_folder_is(d, folder))
+                || dir
+                    .as_deref()
+                    .is_some_and(|dir| d.profile.as_deref() == Some(dir))
+        });
+        if !profile_ok || !wanted.is_none_or(|w| state_name(d) == w) {
+            continue;
+        }
+        if window.contains(&total) {
+            rows.push(row(d));
+        }
+        total += 1;
+    }
+    let shown = crate::control_ops::targets::within_budget(rows);
+    let next = offset + shown.len();
+    Ok(json!({
+        "items": shown,
+        "total": total,
+        "nextOffset": if next < total { Value::from(next) } else { Value::Null },
+    }))
 }
 
 fn in_progress(d: &Download) -> Option<String> {
@@ -251,13 +266,13 @@ fn remove(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> 
 fn clear(c: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlError> {
     let s = now(c);
     let before = own_downloads(&s).len();
-    for d in own_downloads(&s)
+    let targets: Vec<String> = own_downloads(&s)
         .iter()
         .filter(|d| d.state != DownloadState::Downloading)
-    {
-        let _ = c.dispatch_action(Action::RemoveDownload {
-            id: d.id.to_string(),
-        });
+        .map(|d| d.id.to_string())
+        .collect();
+    for id in &targets {
+        let _ = c.dispatch_action(Action::RemoveDownload { id: id.clone() });
     }
     Ok(json!({ "removed": before - own_downloads(&now(c)).len() }))
 }

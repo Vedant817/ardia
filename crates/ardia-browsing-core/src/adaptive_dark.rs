@@ -19,10 +19,13 @@ pub enum ToggleSiteError {
 
 #[must_use]
 pub fn site_of(url: &str) -> Option<String> {
-    let lower = url.trim().to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))?;
+    let trimmed = url.trim();
+    let bytes = trimmed.as_bytes();
+    let rest = ["https://", "http://"].iter().find_map(|scheme| {
+        (bytes.len() >= scheme.len()
+            && bytes[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes()))
+        .then(|| &trimmed[scheme.len()..])
+    })?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = rest.get(..end)?;
     let host = authority.rsplit('@').next().unwrap_or(authority);
@@ -31,6 +34,7 @@ pub fn site_of(url: &str) -> Option<String> {
     } else {
         host.split(':').next()?.to_owned()
     };
+    let host = host.to_ascii_lowercase();
     valid_site(&host).then_some(host)
 }
 

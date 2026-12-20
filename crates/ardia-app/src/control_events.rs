@@ -980,8 +980,13 @@ pub fn clipped_row(row: Value) -> Value {
     let clipped: Vec<String> = fields
         .iter()
         .filter(|(_, v)| {
-            v.as_str()
-                .is_some_and(|text| text.encode_utf16().count() > CLIPPED_STRING_CHARS)
+            v.as_str().is_some_and(|text| {
+                if text.is_ascii() {
+                    text.len() > CLIPPED_STRING_CHARS
+                } else {
+                    text.encode_utf16().count() > CLIPPED_STRING_CHARS
+                }
+            })
         })
         .map(|(k, _)| k.clone())
         .collect();
