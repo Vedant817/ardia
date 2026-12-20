@@ -113,8 +113,9 @@ struct BuildIndex<'a> {
 impl<'a> BuildIndex<'a> {
     fn new(state: &'a BrowserState) -> Self {
         let mut innermost: HashMap<&str, (usize, &GroupId)> = HashMap::new();
+        let depths = groups::group_depths(&state.groups);
         for group in state.groups.values() {
-            let depth = groups::depth(&state.groups, group.id.as_str());
+            let depth = depths.get(group.id.as_str()).copied().unwrap_or(0);
             for tab in &group.tab_ids {
                 let deeper = innermost
                     .get(tab.as_str())
@@ -184,14 +185,13 @@ fn push(stack: &mut [Open], out: &mut Vec<Entry>, entry: Entry) {
     }
 }
 
-fn build(state: &BrowserState, tabs: &[Arc<Tab>]) -> Vec<Entry> {
+fn build(state: &BrowserState, tabs: &[Arc<Tab>], index: &mut BuildIndex) -> Vec<Entry> {
     if tabs.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut stack: Vec<Open> = Vec::new();
     let mut seen_splits: HashSet<&str> = HashSet::new();
-    let mut index = BuildIndex::new(state);
     for tab in tabs {
         {
             let chain = index.group_chain(state, tab.id.as_str());
@@ -280,10 +280,11 @@ fn build_sections(
             None => unpinned.push(tab),
         }
     }
+    let mut index = BuildIndex::new(state);
     Sections {
-        pinned: build(state, &pinned),
+        pinned: build(state, &pinned, &mut index),
         live_folder_tabs,
-        unpinned: build(state, &unpinned),
+        unpinned: build(state, &unpinned, &mut index),
         tiles,
         generation: 0,
         structural_generation: 0,

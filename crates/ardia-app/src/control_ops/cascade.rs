@@ -198,7 +198,7 @@ fn specificity_of(rule: &Value, matching: Option<&Value>) -> (String, Specificit
 }
 
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     style: Value,
     origin: String,
     selector: String,
@@ -281,14 +281,26 @@ struct Found<'a> {
     shorthand: Option<String>,
 }
 
+fn key_matches(name: &str, property: &str) -> bool {
+    if name.starts_with("--") {
+        name == property
+    } else if name.is_ascii() && property.is_ascii() {
+        name.eq_ignore_ascii_case(property)
+    } else {
+        name.to_lowercase() == property
+    }
+}
+
 fn declarations_for<'a>(style: &'a Value, property: &str) -> Vec<Found<'a>> {
     let props = list(field(Some(style), "cssProperties"));
     let longhand_named = |prop: &Value| {
         list(field(Some(prop), "longhandProperties"))
             .iter()
             .any(|longhand| {
-                property_key(&text(field(Some(longhand), "name"), 256).unwrap_or_default())
-                    == property
+                key_matches(
+                    &text(field(Some(longhand), "name"), 256).unwrap_or_default(),
+                    property,
+                )
             })
     };
     let expanded_here = props.iter().any(longhand_named);
@@ -297,7 +309,7 @@ fn declarations_for<'a>(style: &'a Value, property: &str) -> Vec<Found<'a>> {
         let Some(name) = text(field(Some(prop), "name"), 256) else {
             continue;
         };
-        if property_key(&name) == property {
+        if key_matches(&name, property) {
             if !(expanded_here && field(Some(prop), "implicit") == Some(&Value::Bool(true))) {
                 found.push(Found {
                     prop,
@@ -309,7 +321,7 @@ fn declarations_for<'a>(style: &'a Value, property: &str) -> Vec<Found<'a>> {
         }
         for longhand in list(field(Some(prop), "longhandProperties")) {
             if let Some(long_name) = text(field(Some(longhand), "name"), 256)
-                && property_key(&long_name) == property
+                && key_matches(&long_name, property)
             {
                 found.push(Found {
                     prop,
@@ -322,19 +334,24 @@ fn declarations_for<'a>(style: &'a Value, property: &str) -> Vec<Found<'a>> {
     found
 }
 
+fn layer_ranks(styles: &[Entry]) -> HashMap<String, i64> {
+    let mut ranks: HashMap<String, i64> = HashMap::new();
+    for (i, entry) in styles.iter().enumerate() {
+        if let Some(layer) = &entry.layer {
+            ranks.entry(layer.clone()).or_insert(i as i64);
+        }
+    }
+    ranks
+}
+
 fn candidates_of(
     styles: &[Entry],
+    ranks: &HashMap<String, i64>,
     property: &str,
     headers: &HashMap<String, SheetHeader>,
     inherited_from: i64,
     start: i64,
 ) -> Vec<Candidate> {
-    let mut ranks: HashMap<&str, i64> = HashMap::new();
-    for (i, entry) in styles.iter().enumerate() {
-        if let Some(layer) = &entry.layer {
-            ranks.entry(layer.as_str()).or_insert(i as i64);
-        }
-    }
     let mut out = Vec::new();
     let mut order = start;
     for entry in styles {
@@ -597,10 +614,18 @@ fn styles_of_level(level: &Value, with_attributes: bool) -> Vec<Entry> {
     styles
 }
 
+pub fn prepared_styles(matched: &Value) -> Vec<Entry> {
+    styles_of_level(matched, true)
+}
+
 pub fn declared_properties(matched: &Value) -> Vec<String> {
+    declared_properties_prepared(&styles_of_level(matched, true))
+}
+
+pub fn declared_properties_prepared(own: &[Entry]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for entry in styles_of_level(matched, true) {
+    for entry in own {
         if entry.origin == "user-agent" {
             continue;
         }
@@ -639,6 +664,17 @@ pub fn cascade_for(
     properties: &[String],
     headers: &HashMap<String, SheetHeader>,
 ) -> Value {
+    let own = styles_of_level(matched, true);
+    cascade_for_prepared(matched, computed, properties, headers, &own)
+}
+
+pub fn cascade_for_prepared(
+    matched: &Value,
+    computed: &Value,
+    properties: &[String],
+    headers: &HashMap<String, SheetHeader>,
+    own: &[Entry],
+) -> Value {
     let mut computed_values: HashMap<String, String> = HashMap::new();
     let entries = field(Some(computed), "computedStyle").unwrap_or(computed);
     for entry in list(Some(entries)) {
@@ -649,7 +685,7 @@ pub fn cascade_for(
             computed_values.insert(name, value);
         }
     }
-    let own = styles_of_level(matched, true);
+    let own_ranks = layer_ranks(own);
     let inherited: Vec<&Value> = list(field(Some(matched), "inherited"))
         .iter()
         .take(MAX_INHERITED)
@@ -662,23 +698,31 @@ pub fn cascade_for(
             .unwrap_or_else(|| is_inherited(p))
     };
     let mut so_far = 0usize;
+    let mut inherited_styles: Option<Vec<(Vec<Entry>, HashMap<String, i64>)>> = None;
     let rows: Vec<Value> = properties
         .iter()
         .take(MAX_PROPERTIES)
         .map(|raw| {
             let property = property_key(&utf16_slice(raw, 256));
-            let mut candidates = candidates_of(&own, &property, headers, 0, 0);
+            let mut candidates = candidates_of(&own, &own_ranks, &property, headers, 0, 0);
             let mut winner = pick_winner(&candidates);
             if winner.is_none() && inherits(&property) {
-                for (i, level) in inherited.iter().enumerate() {
-                    let depth = i as i64 + 1;
-                    let found = candidates_of(
-                        &styles_of_level(level, false),
-                        &property,
-                        headers,
-                        depth,
-                        depth * 1_000_000,
+                if inherited_styles.is_none() {
+                    inherited_styles = Some(
+                        inherited
+                            .iter()
+                            .map(|level| {
+                                let styles = styles_of_level(level, false);
+                                let ranks = layer_ranks(&styles);
+                                (styles, ranks)
+                            })
+                            .collect(),
                     );
+                }
+                for (i, (styles, ranks)) in inherited_styles.as_ref().unwrap().iter().enumerate() {
+                    let depth = i as i64 + 1;
+                    let found =
+                        candidates_of(styles, ranks, &property, headers, depth, depth * 1_000_000);
                     let offset = candidates.len();
                     let picked = pick_winner(&found);
                     candidates.extend(found);

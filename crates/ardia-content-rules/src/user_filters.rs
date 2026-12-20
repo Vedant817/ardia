@@ -98,22 +98,15 @@ fn operator(name: &str) -> Option<&'static str> {
 }
 
 pub fn digest_of(text: &str) -> String {
-    let hash = Sha256::digest(format!("{PARSER_VERSION}\n{text}").as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(PARSER_VERSION.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(text.as_bytes());
+    let hash = hasher.finalize();
     hash[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn encode(value: &Value) -> String {
-    fn sorted(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let ordered: BTreeMap<String, Value> =
-                    map.iter().map(|(k, v)| (k.clone(), sorted(v))).collect();
-                serde_json::to_value(ordered).unwrap_or(Value::Null)
-            }
-            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
-    }
     fn write(value: &Value, out: &mut String) {
         match value {
             Value::Object(map) => {
@@ -123,7 +116,7 @@ pub fn encode(value: &Value) -> String {
                     if i > 0 {
                         out.push(',');
                     }
-                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
                     out.push(':');
                     write(v, out);
                 }
@@ -143,7 +136,7 @@ pub fn encode(value: &Value) -> String {
         }
     }
     let mut out = String::new();
-    write(&sorted(value), &mut out);
+    write(value, &mut out);
     out
 }
 

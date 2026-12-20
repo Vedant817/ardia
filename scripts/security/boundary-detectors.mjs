@@ -42,7 +42,10 @@ function sources(node, out = []) {
   return out;
 }
 
+const binders = new WeakMap();
 function binder(file) {
+  const existing = binders.get(file);
+  if (existing) return existing;
   const host = {
     getSourceFile: (name) => (name === file.fileName ? file : undefined),
     writeFile() {},
@@ -55,11 +58,18 @@ function binder(file) {
     readFile: () => undefined,
   };
   const checker = ts.createProgram([file.fileName], { noLib: true, noResolve: true, allowJs: true, types: [] }, host).getTypeChecker();
-  return (node) => (ts.isShorthandPropertyAssignment(node) ? checker.getShorthandAssignmentValueSymbol(node) : checker.getSymbolAtLocation(node)) ?? null;
+  const symbols = new WeakMap();
+  const symbolOf = (node) => {
+    if (!symbols.has(node)) {
+      symbols.set(node, (ts.isShorthandPropertyAssignment(node) ? checker.getShorthandAssignmentValueSymbol(node) : checker.getSymbolAtLocation(node)) ?? null);
+    }
+    return symbols.get(node);
+  };
+  binders.set(file, symbolOf);
+  return symbolOf;
 }
 
-function resolver(file, member, seedNames) {
-  const symbolOf = binder(file);
+function resolver(file, member, seedNames, symbolOf = binder(file)) {
   const aliases = new Set();
   const holders = new Map();
   const passedKeys = new Set();
@@ -128,8 +138,9 @@ function resolver(file, member, seedNames) {
 }
 
 function calls(file, member, { seedNames = [], members = true } = {}) {
-  const targets = resolver(file, member, seedNames);
-  const applies = resolver(file, "apply", ["apply"]);
+  const symbolOf = binder(file);
+  const targets = resolver(file, member, seedNames, symbolOf);
+  const applies = resolver(file, "apply", ["apply"], symbolOf);
   const found = [];
   const record = (node, args) => {
     const target = targets(node, { members });

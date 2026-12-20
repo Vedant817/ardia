@@ -263,9 +263,7 @@ impl TabsData {
         };
         list.insert(anchor.min(list.len()), moved);
         renumber(list);
-        for t in list.iter() {
-            delta.put(t);
-        }
+        delta.put_many(list);
     }
 
     fn place_after(list: &mut [Tab], after: Option<&str>, delta: &mut Delta) -> f64 {
@@ -279,9 +277,7 @@ impl TabsData {
             return between;
         }
         renumber(list);
-        for tab in list.iter() {
-            delta.put(tab);
-        }
+        delta.put_many(list);
         list.get(index)
             .map_or(end, |t| t.position + POSITION_STEP / 2.0)
     }

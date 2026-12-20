@@ -11,7 +11,6 @@ pub const MAX_SOURCE_PATH: usize = 2048;
 const MAX_SEGMENTS: usize = 1_000_000;
 const MAX_LINES: usize = 200_000;
 const MAX_SECTIONS: usize = 64;
-const B64: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 type Segment = [i64; 5];
 
@@ -49,6 +48,9 @@ pub fn text(value: Option<&Value>, max: usize) -> Option<String> {
 }
 
 pub fn utf16_slice(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
     let mut units = 0;
     let mut out = String::new();
     for c in text.chars() {
@@ -76,16 +78,27 @@ pub fn safe_whole(value: Option<&Value>) -> Option<i64> {
     (n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as i64)
 }
 
+fn b64_digit(byte: u8) -> Option<i64> {
+    match byte {
+        b'A'..=b'Z' => Some((byte - b'A') as i64),
+        b'a'..=b'z' => Some((byte - b'a' + 26) as i64),
+        b'0'..=b'9' => Some((byte - b'0' + 52) as i64),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
 fn decode_mappings(mappings: &str) -> Option<Vec<Vec<Segment>>> {
-    let chars: Vec<char> = mappings.chars().collect();
+    let bytes = mappings.as_bytes();
     let mut lines: Vec<Vec<Segment>> = Vec::new();
     let mut line: Vec<Segment> = Vec::new();
     let (mut source, mut src_line, mut src_col, mut name) = (0i64, 0i64, 0i64, 0i64);
     let (mut count, mut line_count) = (0usize, 0usize);
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == ';' {
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b';' {
             line_count += 1;
             if line_count > MAX_LINES {
                 return None;
@@ -94,43 +107,48 @@ fn decode_mappings(mappings: &str) -> Option<Vec<Vec<Segment>>> {
             i += 1;
             continue;
         }
-        if c == ',' {
+        if c == b',' {
             i += 1;
             continue;
         }
-        let mut fields: Vec<i64> = Vec::new();
-        while i < chars.len() && chars[i] != ',' && chars[i] != ';' {
+        let mut fields = [0i64; 5];
+        let mut nfields = 0usize;
+        while i < bytes.len() && bytes[i] != b',' && bytes[i] != b';' {
             let (mut value, mut shift, mut more) = (0i64, 0u32, true);
             while more {
-                let digit = chars.get(i).and_then(|c| B64.find(*c)).map(|d| d as i64);
+                let digit = bytes.get(i).and_then(|b| b64_digit(*b));
                 i += 1;
                 let digit = digit.filter(|_| shift <= 30)?;
                 more = digit & 32 != 0;
                 value += (digit & 31) << shift;
                 shift += 5;
             }
-            fields.push(if value % 2 == 1 {
+            if nfields == fields.len() {
+                return None;
+            }
+            fields[nfields] = if value % 2 == 1 {
                 -(value / 2)
             } else {
                 value / 2
-            });
+            };
+            nfields += 1;
         }
         count += 1;
-        if count > MAX_SEGMENTS || !matches!(fields.len(), 1 | 4 | 5) {
+        if count > MAX_SEGMENTS || !matches!(nfields, 1 | 4 | 5) {
             return None;
         }
         let column = line.last().map_or(0, |prev| prev[0]) + fields[0];
         if column < 0 {
             return None;
         }
-        if fields.len() == 1 {
+        if nfields == 1 {
             line.push([column, -1, -1, -1, -1]);
             continue;
         }
         source += fields[1];
         src_line += fields[2];
         src_col += fields[3];
-        if fields.len() == 5 {
+        if nfields == 5 {
             name += fields[4];
         }
         if source < 0 || src_line < 0 || src_col < 0 || name < 0 {
@@ -141,7 +159,7 @@ fn decode_mappings(mappings: &str) -> Option<Vec<Vec<Segment>>> {
             source,
             src_line,
             src_col,
-            if fields.len() == 5 { name } else { -1 },
+            if nfields == 5 { name } else { -1 },
         ]);
     }
     lines.push(line);

@@ -271,23 +271,84 @@ pub fn parse_match_pattern(pattern: &str) -> Result<MatchSpec, &'static str> {
     })
 }
 
+thread_local! {
+    static SPEC_CACHE: std::cell::RefCell<
+        std::collections::HashMap<String, Option<std::sync::Arc<MatchSpec>>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+thread_local! {
+    static NEEDLE_CACHE: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static EXACT_CACHE: std::cell::RefCell<
+        std::collections::HashMap<String, Option<String>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn link_text_cached(text: &str) -> String {
+    NEEDLE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache
+            .entry(text.to_owned())
+            .or_insert_with(|| link_text(text))
+            .clone()
+    })
+}
+
+fn exact_address_cached(text: &str) -> Option<String> {
+    EXACT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache
+            .entry(text.to_owned())
+            .or_insert_with(|| exact_address(text))
+            .clone()
+    })
+}
+
+fn parse_match_pattern_cached(pattern: &str) -> Option<std::sync::Arc<MatchSpec>> {
+    SPEC_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache
+            .entry(pattern.to_owned())
+            .or_insert_with(|| parse_match_pattern(pattern).ok().map(std::sync::Arc::new))
+            .clone()
+    })
+}
+
 fn is_ip(host: &str) -> bool {
     host.starts_with('[') || is_ipv4(host)
 }
 
 fn path_and_query(url: &url::Url) -> String {
-    format!(
-        "{}{}",
-        url.path(),
-        url.query().map_or_else(String::new, |q| format!("?{q}"))
-    )
+    match url.query() {
+        Some(query) => {
+            let mut out = String::with_capacity(url.path().len() + 1 + query.len());
+            out.push_str(url.path());
+            out.push('?');
+            out.push_str(query);
+            out
+        }
+        None => url.path().to_owned(),
+    }
 }
 
 #[must_use]
 pub fn matches_url(spec: &MatchSpec, href: &str) -> bool {
-    let Ok(url) = url::Url::parse(href) else {
-        return false;
-    };
+    url::Url::parse(href)
+        .ok()
+        .is_some_and(|url| matches_url_parsed(spec, &url))
+}
+
+fn matches_url_parsed(spec: &MatchSpec, url: &url::Url) -> bool {
     if !spec.schemes.contains(&url.scheme()) {
         return false;
     }
@@ -295,37 +356,44 @@ pub fn matches_url(spec: &MatchSpec, href: &str) -> bool {
         return true;
     }
     if !spec.file {
-        let host = url
-            .host_str()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_lowercase();
+        let host_raw = url.host_str().unwrap_or("").trim_end_matches('.');
+        let lowered;
+        let host: &str = if host_raw.is_ascii() && !host_raw.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            host_raw
+        } else {
+            lowered = host_raw.to_lowercase();
+            &lowered
+        };
         let pattern = spec.host.trim_end_matches('.');
         let host_ok = host == pattern
             || (spec.sub && pattern.is_empty())
             || (spec.sub
-                && !is_ip(&host)
+                && !is_ip(host)
                 && host.len() > pattern.len() + 1
-                && host.ends_with(&format!(".{pattern}")));
+                && host.ends_with(pattern)
+                && host.as_bytes()[host.len() - pattern.len() - 1] == b'.');
         if !host_ok {
             return false;
         }
     }
-    if let Some(port) = &spec.port
-        && url
-            .port_or_known_default()
-            .map(|p| p.to_string())
-            .as_deref()
-            != Some(port.as_str())
-    {
-        return false;
+    if let Some(port) = &spec.port {
+        let want = port.parse::<u32>().unwrap_or(u32::MAX);
+        if url.port_or_known_default().map(u32::from) != Some(want) {
+            return false;
+        }
     }
     let path = path_and_query(&url);
-    if spec.path == format!("{path}/*") {
+    if spec.path.strip_suffix("/*") == Some(path.as_str()) {
         return true;
     }
-    let decoded = decode_uri(&path).unwrap_or_else(|| path.clone());
-    glob_matches(&spec.path, &path) || glob_matches(&spec.path, &decoded)
+    if glob_matches(&spec.path, &path) {
+        return true;
+    }
+    match decode_uri(&path) {
+        Some(decoded) => glob_matches(&spec.path, &decoded),
+        None => false,
+    }
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -409,9 +477,12 @@ pub fn pattern_problem(pattern: &str) -> Option<&'static str> {
 }
 
 fn wildcard_matches(pattern: &str, href: &str) -> bool {
-    let Ok(url) = url::Url::parse(href) else {
-        return false;
-    };
+    url::Url::parse(href)
+        .ok()
+        .is_some_and(|url| wildcard_matches_url(pattern, &url))
+}
+
+fn wildcard_matches_url(pattern: &str, url: &url::Url) -> bool {
     let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
         return false;
     };
@@ -426,10 +497,22 @@ fn wildcard_matches(pattern: &str, href: &str) -> bool {
     } else {
         String::new()
     };
-    let shown = display_host(host);
-    [host.to_owned(), shown]
-        .iter()
-        .any(|h| glob_matches(&glob, &format!("{h}{rest}")))
+    let test = |h: &str| {
+        if rest.is_empty() {
+            glob_matches(&glob, h)
+        } else {
+            glob_matches(&glob, &format!("{h}{rest}"))
+        }
+    };
+    if test(host) {
+        return true;
+    }
+    let punycode = host.split('.').any(|label| {
+        label
+            .get(..4)
+            .is_some_and(|h| h.eq_ignore_ascii_case("xn--"))
+    });
+    punycode && test(&display_host(host))
 }
 
 fn is_google_host(host: &str) -> bool {
@@ -491,8 +574,16 @@ fn wrapper_params(host: &str, path: &str) -> Option<&'static [&'static str]> {
     None
 }
 
+fn is_web_address(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|h| !h.is_empty())
+}
+
 fn unwrap_once(href: &str) -> Option<String> {
     let url = web_address(href)?;
+    unwrap_once_url(&url)
+}
+
+fn unwrap_once_url(url: &url::Url) -> Option<String> {
     let host = url.host_str()?.to_lowercase();
     let params = wrapper_params(&host, url.path())?;
     for name in params {
@@ -542,38 +633,75 @@ fn decode_percent_all(text: &str) -> Option<String> {
 
 impl LinkCondition {
     fn matches_one(&self, href: &str) -> bool {
+        self.matches_parsed(href, None)
+    }
+
+    fn matches_parsed(&self, href: &str, parsed: Option<&url::Url>) -> bool {
         match self {
             LinkCondition::Any => true,
             LinkCondition::Contains(text) => {
-                let needle = link_text(text);
+                let needle = link_text_cached(text);
                 let hay = link_text(href);
                 hay.contains(&needle)
                     || decode_percent_all(&hay)
                         .is_some_and(|decoded| decoded.to_lowercase().contains(&needle))
             }
-            LinkCondition::Equals(text) => {
-                web_address(href).is_some_and(|u| Some(page_of(&u)) == exact_address(text))
-            }
+            LinkCondition::Equals(text) => match parsed {
+                Some(u) if is_web_address(u) => Some(page_of(u)) == exact_address_cached(text),
+                _ => web_address(href)
+                    .is_some_and(|u| Some(page_of(&u)) == exact_address_cached(text)),
+            },
             LinkCondition::Pattern(pattern) => {
                 let pattern = pattern.trim();
                 if is_wildcard_pattern(pattern) {
-                    wildcard_matches(pattern, href)
+                    match parsed {
+                        Some(u) => wildcard_matches_url(pattern, u),
+                        None => wildcard_matches(pattern, href),
+                    }
                 } else {
-                    parse_match_pattern(pattern).is_ok_and(|spec| matches_url(&spec, href))
+                    parse_match_pattern_cached(pattern).is_some_and(|spec| match parsed {
+                        Some(u) => matches_url_parsed(&spec, u),
+                        None => matches_url(&spec, href),
+                    })
                 }
             }
-            LinkCondition::Site(host) => parse_match_pattern(&format!("*://*.{host}/*"))
-                .is_ok_and(|spec| matches_url(&spec, href)),
+            LinkCondition::Site(host) => parse_match_pattern_cached(&format!("*://*.{host}/*"))
+                .is_some_and(|spec| match parsed {
+                    Some(u) => matches_url_parsed(&spec, u),
+                    None => matches_url(&spec, href),
+                }),
         }
     }
 
     #[must_use]
     pub fn matches(&self, href: &str) -> bool {
-        if self.matches_one(href) {
+        let parsed = url::Url::parse(href).ok();
+        if self.matches_parsed(href, parsed.as_ref()) {
             return true;
         }
-        let destination = link_destination(href);
-        destination != href && self.matches_one(&destination)
+        let destination = match parsed.as_ref().filter(|u| is_web_address(u)) {
+            Some(first) => {
+                let mut current = href.to_owned();
+                let mut url = first.clone();
+                for _ in 0..MAX_LINK_UNWRAPS {
+                    let Some(next) = unwrap_once_url(&url) else {
+                        break;
+                    };
+                    current = next;
+                    let Some(next_url) = web_address(&current) else {
+                        break;
+                    };
+                    url = next_url;
+                }
+                current
+            }
+            None => href.to_owned(),
+        };
+        if destination == href {
+            return false;
+        }
+        let dest_parsed = url::Url::parse(&destination).ok();
+        self.matches_parsed(&destination, dest_parsed.as_ref())
     }
 
     #[must_use]

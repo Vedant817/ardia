@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::suggest::{CommandAction, Suggestion, match_actions, page_key};
+use super::suggest::{Suggestion, page_key};
 use super::url::{encode_uri_component, host_of};
 
 pub const QUERY_SLOT: &str = "{query}";
@@ -489,12 +489,13 @@ pub fn match_provider_rows(rows: &[ProviderRow], text: &str) -> Vec<ProviderRow>
     let mut buckets = [Vec::new(), Vec::new(), Vec::new()];
     for row in rows {
         let title = row.title.to_lowercase();
-        let haystack = format!(
-            "{title} {} {}",
-            row.subtitle.as_deref().unwrap_or("").to_lowercase(),
-            row.url.to_lowercase()
-        );
-        if !tokens.iter().all(|t| haystack.contains(t)) {
+        let subtitle = row.subtitle.as_deref().unwrap_or("");
+        let matches = tokens.iter().all(|t| {
+            title.contains(t)
+                || crate::contains_token(subtitle, t)
+                || crate::contains_token(&row.url, t)
+        });
+        if !matches {
             continue;
         }
         let first = tokens[0];
@@ -652,6 +653,105 @@ pub enum ExtensionOpen {
 const EXTENSION_MIN_PARTIAL: usize = 3;
 const EXTENSION_MIN_SCORE: f64 = 50.0;
 
+fn plain_subsequence(needle: &str, plain: &str) -> bool {
+    let mut wanted = needle.chars().peekable();
+    for c in plain.chars() {
+        if wanted.peek() == Some(&c) {
+            wanted.next();
+        }
+    }
+    wanted.peek().is_none()
+}
+
+fn title_contains_ascii(title: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > title.len() {
+        return false;
+    }
+    title
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()))
+}
+
+fn title_subsequence_ascii(title: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    let mut at = 0;
+    for byte in title.bytes().filter(|b| b.is_ascii_alphanumeric()) {
+        if at < needle.len() && byte.to_ascii_lowercase() == needle[at] {
+            at += 1;
+        }
+    }
+    at == needle.len()
+}
+
+fn extension_score_lowered(title: &str, q: &str, tokens: &[&str]) -> (f64, bool) {
+    let lower = title.to_lowercase();
+    let exact = lower == q;
+    if exact {
+        return (1000.0, true);
+    }
+    let mut plain = String::with_capacity(lower.len());
+    let mut words: Vec<std::ops::Range<usize>> = Vec::new();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        let start = plain.len();
+        plain.push_str(word);
+        words.push(start..plain.len());
+    }
+    let mut score = if lower.starts_with(q) { 200.0 } else { 0.0 };
+    for token in tokens {
+        if let Some(i) = words
+            .iter()
+            .position(|w| plain[w.clone()].starts_with(token))
+        {
+            score += 60.0 + token.len() as f64 * 4.0 - i as f64 * 2.0;
+        } else if token.len() >= 3 && lower.contains(token) {
+            score += 25.0 + token.len() as f64;
+        } else if token.len() >= 2 && plain_subsequence(token, &plain) {
+            score += 8.0;
+        } else {
+            return (0.0, exact);
+        }
+    }
+    (score - words.len() as f64, exact)
+}
+
+fn extension_score_ascii(title: &str, q: &str, tokens: &[&str]) -> (f64, bool) {
+    let exact = title.eq_ignore_ascii_case(q);
+    if exact {
+        return (1000.0, true);
+    }
+    let words: Vec<&str> = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut score = if title.len() >= q.len() && title[..q.len()].eq_ignore_ascii_case(q) {
+        200.0
+    } else {
+        0.0
+    };
+    for token in tokens {
+        if let Some(i) = words
+            .iter()
+            .position(|w| w.len() >= token.len() && w[..token.len()].eq_ignore_ascii_case(token))
+        {
+            score += 60.0 + token.len() as f64 * 4.0 - i as f64 * 2.0;
+        } else if token.len() >= 3 && title_contains_ascii(title, token) {
+            score += 25.0 + token.len() as f64;
+        } else if token.len() >= 2 && title_subsequence_ascii(title, token) {
+            score += 8.0;
+        } else {
+            return (0.0, exact);
+        }
+    }
+    (score - words.len() as f64, exact)
+}
+
 pub fn extension_suggestions(
     query: &str,
     extensions: &[ExtensionCandidate],
@@ -660,31 +760,49 @@ pub fn extension_suggestions(
     if extensions.is_empty() {
         return (Vec::new(), false);
     }
-    let q = query.trim();
-    let actions: Vec<CommandAction> = extensions
+    let trimmed = query.trim();
+    let q = trimmed
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if q.chars().count() < 2 {
+        return (Vec::new(), false);
+    }
+    let tokens: Vec<&str> = q
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let ascii_q = q.is_ascii();
+    let mut hits: Vec<(usize, f64, bool)> = extensions
         .iter()
-        .map(|x| CommandAction {
-            id: x.id.clone(),
-            title: x.title.clone(),
-            keywords: Vec::new(),
-            hint: None,
-            icon: None,
+        .enumerate()
+        .filter_map(|(index, x)| {
+            let (score, exact) = if ascii_q && x.title.is_ascii() {
+                extension_score_ascii(&x.title, &q, &tokens)
+            } else {
+                extension_score_lowered(&x.title, &q, &tokens)
+            };
+            (score > 0.0).then_some((index, score, exact))
         })
         .collect();
-    let matches: Vec<_> = match_actions(q, &actions, limit)
+    hits.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    hits.truncate(limit);
+    let partial_ok = trimmed.chars().count() >= EXTENSION_MIN_PARTIAL;
+    let matches: Vec<(usize, f64, bool)> = hits
         .into_iter()
-        .filter(|(_, score, exact)| {
-            *exact || (q.chars().count() >= EXTENSION_MIN_PARTIAL && *score >= EXTENSION_MIN_SCORE)
-        })
+        .filter(|(_, score, exact)| *exact || (partial_ok && *score >= EXTENSION_MIN_SCORE))
         .collect();
     let Some(first_exact) = matches.first().map(|m| m.2) else {
         return (Vec::new(), false);
     };
     let mut rows = Vec::new();
-    for (i, (action, _, _)) in matches.iter().enumerate() {
-        let Some(x) = extensions.iter().find(|x| x.id == action.id) else {
-            continue;
-        };
+    for (i, (index, _, _)) in matches.iter().enumerate() {
+        let x = &extensions[*index];
         let row = |open| Suggestion::Extension {
             id: x.id.clone(),
             title: x.title.clone(),

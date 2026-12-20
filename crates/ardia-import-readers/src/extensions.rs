@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -144,7 +144,13 @@ fn name_of(manifest: Option<&Map<String, Value>>, folder: Option<&Path>) -> Opti
     messages
         .as_object()?
         .iter()
-        .find(|(k, _)| k.to_lowercase() == key)?
+        .find(|(k, _)| {
+            if k.is_ascii() {
+                k.eq_ignore_ascii_case(&key)
+            } else {
+                k.to_lowercase() == key
+            }
+        })?
         .1
         .get("message")?
         .as_str()
@@ -185,6 +191,10 @@ pub fn list(profile: &Path) -> Vec<ImportedExtension> {
             }
         }
     }
+    let mut pinned_index: HashMap<&str, usize> = HashMap::new();
+    for (index, id) in pinned.iter().enumerate() {
+        pinned_index.entry(id.as_str()).or_insert(index);
+    }
     let mut out = Vec::new();
     for (id, entry) in &settings {
         if !is_extension_id(id) || NOT_OFFERED.contains(&id.as_str()) {
@@ -208,11 +218,11 @@ pub fn list(profile: &Path) -> Vec<ImportedExtension> {
             name: name_of(manifest.as_ref(), folder.as_deref()).unwrap_or_else(|| id.clone()),
             web_store_url: format!("{WEB_STORE_DETAIL}{id}"),
             enabled: !reasons.contains(&USER_ACTION),
-            pinned_index: pinned.iter().position(|p| p == id),
+            pinned_index: pinned_index.get(id.as_str()).copied(),
             skip: skip(location, entry, manifest.as_ref(), &reasons),
         });
     }
-    out.sort_by_key(|e| e.name.to_lowercase());
+    out.sort_by_cached_key(|e| e.name.to_lowercase());
     out
 }
 

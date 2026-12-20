@@ -71,11 +71,22 @@ pub fn visit_of(entry: &HistoryEntry, known: Option<HistoryValue>) -> HistoryVal
     merged_visit(local_value(entry), known)
 }
 
+fn near_sorted(times: &[i64], t: i64) -> bool {
+    if times.is_sorted() {
+        let at = times.partition_point(|k| *k < t.saturating_sub(SAME_VISIT_MS));
+        times
+            .get(at)
+            .is_some_and(|k| k.abs_diff(t) <= SAME_VISIT_MS.unsigned_abs())
+    } else {
+        near(times, t)
+    }
+}
+
 fn merged_visit(local: HistoryValue, known: Option<HistoryValue>) -> HistoryValue {
     match known {
         Some(known)
             if same_visits(&local.vt, &known.vt)
-                || local.vt.iter().all(|t| near(&known.vt, *t)) =>
+                || local.vt.iter().all(|t| near_sorted(&known.vt, *t)) =>
         {
             known
         }
@@ -295,7 +306,7 @@ pub fn plan_apply(
                 let have = old.map(|o| o.visit_times.clone()).unwrap_or_default();
                 let fresh: Vec<i64> = kept_visits(&v.vt)
                     .into_iter()
-                    .filter(|t| *t >= since && !near(&have, *t))
+                    .filter(|t| *t >= since && !near_sorted(&have, *t))
                     .collect();
                 if !fresh.is_empty() {
                     plan.add.push((url.to_owned(), v.t.clone(), fresh.clone()));

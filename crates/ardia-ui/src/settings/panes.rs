@@ -2202,24 +2202,45 @@ fn resolve_shortcuts(view: &SettingsWindowView) -> Vec<ResolvedShortcut> {
         })
         .collect();
     listed.sort_by_key(|(position, ..)| *position);
+    let mut press_holders: HashMap<ardia_state::shortcuts::Shortcut, Vec<usize>> = HashMap::new();
+    let mut chord_holders: HashMap<(i64, u64), Vec<usize>> = HashMap::new();
+    for (index, (_, id, _, primary, _)) in listed.iter().enumerate() {
+        if let Some(primary) = primary {
+            press_holders
+                .entry(map.layer().pressed(*primary))
+                .or_default()
+                .push(index);
+        }
+        if let Some(chord) = mouse.get(id.as_ref()) {
+            chord_holders.entry(*chord).or_default().push(index);
+        }
+    }
     listed
         .iter()
-        .map(|(_, id, title, primary, shown)| {
+        .enumerate()
+        .map(|(index, (_, id, title, primary, shown))| {
             let path = paths
                 .get(menu_path_id(menu_anchor(id)))
                 .cloned()
                 .unwrap_or_else(|| fallback_path(id));
             let chord = mouse.get(id.as_ref());
-            let conflicts = listed
-                .iter()
-                .filter(|(_, other, _, keys, _)| {
-                    other != id
-                        && (keys
-                            .zip(*primary)
-                            .is_some_and(|(theirs, ours)| map.layer().same_press(theirs, ours))
-                            || chord.is_some_and(|ours| mouse.get(other.as_ref()) == Some(ours)))
-                })
-                .map(|(_, other, title, _, _)| (other.clone(), title.clone()))
+            let mut conflict_at: Vec<usize> = Vec::new();
+            if let Some(primary) = primary
+                && let Some(found) = press_holders.get(&map.layer().pressed(*primary))
+            {
+                conflict_at.extend(found.iter().copied());
+            }
+            if let Some(chord) = chord
+                && let Some(found) = chord_holders.get(chord)
+            {
+                conflict_at.extend(found.iter().copied());
+            }
+            conflict_at.sort_unstable();
+            conflict_at.dedup();
+            let conflicts = conflict_at
+                .into_iter()
+                .filter(|&other| other != index && listed[other].1 != *id)
+                .map(|other| (listed[other].1.clone(), listed[other].2.clone()))
                 .collect();
             ShortcutEntry {
                 id: id.clone(),

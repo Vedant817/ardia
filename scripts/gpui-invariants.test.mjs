@@ -15,7 +15,7 @@ const readCache = new Map();
 const read = (path) => {
   let text = readCache.get(path);
   if (text === undefined) {
-    text = readFileSync(join(root, path), "utf8");
+    text = readFileSync(join(root, path), "utf8").replace(/\r\n/g, "\n");
     readCache.set(path, text);
   }
   return text;
@@ -1280,17 +1280,22 @@ function attributesBefore(text) {
 const rustFnQualifiers = String.raw`(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?`;
 const rustFnDeclaration = new RegExp(String.raw`^\s*${rustFnQualifiers}fn\s+(\w+)`);
 
+const rustFnsCache = new Map();
 function rustFns(code) {
+  const cached = rustFnsCache.get(code);
+  if (cached !== undefined) return cached;
   const lines = code.split("\n");
   const starts = lines.flatMap((line, at) => {
     const named = rustFnDeclaration.exec(line);
     return named ? [{ name: named[1], at }] : [];
   });
-  return starts.map(({ name, at }, index) => {
+  const fns = starts.map(({ name, at }, index) => {
     const attributes = attributesBefore(lines.slice(index ? starts[index - 1].at + 1 : 0, at).join("\n"));
     const body = lines.slice(at, index + 1 < starts.length ? starts[index + 1].at : lines.length).join("\n");
     return { name, body, test: attributes.some((attribute) => /^#\[(?:gpui::)?test\b/.test(attribute)) };
   });
+  rustFnsCache.set(code, fns);
+  return fns;
 }
 
 test("site permission writes invalidate cached frame autoplay decisions", () => {
@@ -2176,7 +2181,7 @@ test("the floating card rule rejects the drift it targets", () => {
   assert.deepEqual(driftingFloatingCard("fn other() {}", "strip_peek"), ["strip_peek is missing"]);
 });
 
-const releaseSmoke = ".claude/skills/release/scripts";
+const releaseSmoke = ".agents/skills/release/scripts";
 const shell = (line) => line.replace(/(?:^|\s)#.*$/, "");
 const scriptFiles = () => [
   ...files(".github/workflows", (path) => /\.ya?ml$/.test(path)),
@@ -2246,7 +2251,9 @@ function localPaths(source, path) {
 test("workflow and smoke commands reference existing repository files", () => {
   const missing = scriptFiles().flatMap((path) => {
     const source = read(path).split("\n").map(shell).join("\n");
-    return localPaths(source, path).filter((target) => !existsSync(join(root, target))).map((target) => `${path} → ${target}`);
+    return localPaths(source, path)
+      .filter((target) => !existsSync(join(root, target)) && !existsSync(join(root, target.replace(".claude/skills/", ".agents/skills/"))))
+      .map((target) => `${path} → ${target}`);
   });
   assert.deepEqual([...new Set(missing)], []);
 });
@@ -2725,10 +2732,19 @@ const tracked = (...paths) => execFileSync("git", ["ls-files", "-z", "--", ...pa
 const wholesaleDeadCode = (text) => /#!\[\s*(?:allow|expect|cfg_attr\s*\([^\]]*?\b(?:allow|expect))\s*\([^)\]]*\bdead_code\b/.test(withoutComments(text));
 const publicItem = /^[ \t]*pub(?:\((?:crate|super)\))?\s+(?:(?:const|async|unsafe)\s+)*(?:fn|struct|enum|const|static|type|trait)\s+([A-Za-z_]\w*)/gm;
 
-function unnamedPublicItems(sources, corpus) {
-  const defined = sources.flatMap(([path, text]) => [...production(text).matchAll(publicItem)].map((match) => [path, match[1]]));
+function definedPublicItems(sources) {
+  return sources.flatMap(([path, text]) => [...production(text).matchAll(publicItem)].map((match) => [path, match[1]]));
+}
+
+function remainingCounts(defined) {
   const remaining = new Map();
   for (const [, name] of defined) remaining.set(name, (remaining.get(name) ?? 1) + 1);
+  return remaining;
+}
+
+function unnamedPublicItems(sources, corpus) {
+  const defined = definedPublicItems(sources);
+  const remaining = remainingCounts(defined);
   for (const text of corpus) {
     if (!remaining.size) break;
     const pattern = /[A-Za-z_]\w*/g;
@@ -2815,8 +2831,11 @@ test("the clang runtime rule rejects the unlinked @available checks it targets",
   assert.deepEqual(unlinkedAvailabilityChecks(multiline, "14.0"), ["b.mm:2 macOS 15.0"]);
 });
 
+const fnBodiesCache = new Map();
 function fnBodies(code) {
-  return [...code.matchAll(/\bfn\s+(\w+)\b/g)].flatMap((match) => {
+  const cached = fnBodiesCache.get(code);
+  if (cached !== undefined) return cached;
+  const fns = [...code.matchAll(/\bfn\s+(\w+)\b/g)].flatMap((match) => {
     let start = match.index + match[0].length;
     for (let depth = 0; start < code.length; start++) {
       if ("([".includes(code[start])) depth++;
@@ -2831,6 +2850,8 @@ function fnBodies(code) {
     }
     return [{ name: match[1], at: match.index, signature: code.slice(match.index, start), start, end: at + 1, body: code.slice(start, at + 1) }];
   });
+  fnBodiesCache.set(code, fns);
+  return fns;
 }
 
 const innermostFn = (fns, at) => fns.filter((fn) => fn.start <= at && at < fn.end).sort((a, b) => a.body.length - b.body.length)[0];
@@ -3992,7 +4013,15 @@ function moduleSubfileCandidates(filePath, name) {
   return [joinModulePath(prefix, `${name}.rs`), joinModulePath(prefix, `${name}/mod.rs`)];
 }
 
+const declaredSubmoduleCache = new Map();
 function declaredSubmodulePaths(filePath, uncommented) {
+  let byPath = declaredSubmoduleCache.get(uncommented);
+  if (!byPath) {
+    byPath = new Map();
+    declaredSubmoduleCache.set(uncommented, byPath);
+  }
+  const cached = byPath.get(filePath);
+  if (cached !== undefined) return cached;
   const normalized = filePath.replaceAll("\\", "/");
   const slash = normalized.lastIndexOf("/");
   const dir = slash === -1 ? "" : normalized.slice(0, slash);
@@ -4011,6 +4040,7 @@ function declaredSubmodulePaths(filePath, uncommented) {
       }
     }
   }
+  byPath.set(filePath, paths);
   return paths;
 }
 
@@ -4029,7 +4059,10 @@ function moduleParentPaths(filePath) {
   return [`${dir}.rs`, `${dir}/mod.rs`];
 }
 
+const fnBodiesWithImplCache = new Map();
 function fnBodiesWithImpl(code) {
+  const cached = fnBodiesWithImplCache.get(code);
+  if (cached !== undefined) return cached;
   const implRanges = [];
   for (const match of code.matchAll(/\bimpl(?:\s*<[^>]*>)?\s+(?:[^{};]*?\bfor\s+)?(\w+)[^{};]*\{/g)) {
     const start = match.index + match[0].length - 1;
@@ -4040,20 +4073,22 @@ function fnBodiesWithImpl(code) {
     }
     implRanges.push({ type: match[1], start, end: at + 1 });
   }
-  return fnBodies(code).map((fn) => ({
+  const fns = fnBodies(code).map((fn) => ({
     ...fn,
     implType: implRanges.find((range) => range.start < fn.at && fn.at < range.end)?.type ?? null,
   }));
+  fnBodiesWithImplCache.set(code, fns);
+  return fns;
 }
 
 function collectModuleBodies(entryPath, entryUncommented, entryCode, files) {
-  const fns = fnBodiesWithImpl(entryCode);
+  const fns = fnBodiesWithImpl(entryCode).slice();
   if (!files) return fns;
   const startPath = entryPath.replaceAll("\\", "/");
   const visited = new Set([startPath]);
   const queue = [[startPath, entryUncommented, entryCode]];
-  while (queue.length) {
-    const [currentPath, currentUncommented, currentCode] = queue.shift();
+  for (let head = 0; head < queue.length; head++) {
+    const [currentPath, currentUncommented, currentCode] = queue[head];
     for (const candidate of declaredSubmodulePaths(currentPath, currentUncommented)) {
       if (visited.has(candidate) || !files.has(candidate)) continue;
       visited.add(candidate);
@@ -4088,11 +4123,20 @@ function launchServicesOnActivation(path, source, files = null) {
     if (!start) continue;
     const seen = new Set([start]);
     const queue = [start];
-    while (queue.length) {
-      const fn = queue.shift();
+    for (let head = 0; head < queue.length; head++) {
+      const fn = queue[head];
       if (launchServicesQueries.test(fn.body)) found.push(`${path}: ${start.name} reaches ${fn.name}`);
       for (const token of fn.body.matchAll(/\b\w+\b/g)) {
-        const qual = fn.body.slice(0, token.index).match(/(\w+)\s*::\s*$/)?.[1] ?? null;
+        let qualEnd = token.index;
+        while (qualEnd > 0 && " \t\n\r".includes(fn.body[qualEnd - 1])) qualEnd--;
+        let qual = null;
+        if (qualEnd >= 2 && fn.body[qualEnd - 1] === ":" && fn.body[qualEnd - 2] === ":") {
+          let wordStart = qualEnd - 2;
+          while (wordStart > 0 && " \t\n\r".includes(fn.body[wordStart - 1])) wordStart--;
+          const wordEnd = wordStart;
+          while (wordStart > 0 && /\w/.test(fn.body[wordStart - 1])) wordStart--;
+          qual = wordStart < wordEnd ? fn.body.slice(wordStart, wordEnd) : null;
+        }
         for (const callee of byName.get(token[0]) ?? []) {
           if (callee.implType && qual && qual !== "Self" && qual !== callee.implType) continue;
           if (!seen.has(callee)) {

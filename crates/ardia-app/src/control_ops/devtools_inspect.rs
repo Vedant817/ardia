@@ -278,12 +278,13 @@ async fn styles_in(
             headers.insert(id, header);
         }
     }
+    let own = super::cascade::prepared_styles(&matched);
     let wanted = properties
         .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| super::cascade::declared_properties(&matched));
+        .unwrap_or_else(|| super::cascade::declared_properties_prepared(&own));
     Ok(json!({
         "selector": selector,
-        "properties": super::cascade::cascade_for(&matched, &computed, &wanted, &headers),
+        "properties": super::cascade::cascade_for_prepared(&matched, &computed, &wanted, &headers, &own),
     }))
 }
 

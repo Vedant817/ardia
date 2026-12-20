@@ -73,55 +73,107 @@ fn http(url: &str) -> bool {
     lower.starts_with("http:") || lower.starts_with("https:")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ph {
+    Meta,
+    Begin,
+    Complete,
+    Other,
+}
+
+fn ph_of(text: &str) -> Ph {
+    match text {
+        "M" => Ph::Meta,
+        "b" => Ph::Begin,
+        "X" => Ph::Complete,
+        _ => Ph::Other,
+    }
+}
+
 #[derive(Clone, Debug)]
-pub struct Ev {
-    name: String,
-    ph: String,
+pub struct Ev<'a> {
+    name: std::borrow::Cow<'a, str>,
+    ph: Ph,
     ts: f64,
     dur: f64,
     pid: f64,
     tid: f64,
-    args: Value,
+    args: &'a Value,
+    frame: Option<std::borrow::Cow<'a, str>>,
+    nav_id: Option<std::borrow::Cow<'a, str>>,
 }
 
-impl Ev {
+impl Ev<'_> {
     fn data(&self) -> Option<&Value> {
         self.args.get("data")
     }
 
-    fn frame(&self) -> Option<String> {
-        text(self.args.get("frame"), 256).or_else(|| text(field(self.data(), "frame"), 256))
+    fn frame(&self) -> Option<&str> {
+        self.frame.as_deref()
     }
 }
 
-fn normalized(raw: &Value) -> Option<Ev> {
+static EMPTY_ARGS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| json!({}));
+
+fn borrowed_text<'a>(
+    candidate: Option<&'a Value>,
+    max: usize,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let picked = candidate.and_then(Value::as_str)?;
+    if picked.len() <= max {
+        Some(std::borrow::Cow::Borrowed(picked))
+    } else {
+        Some(std::borrow::Cow::Owned(text(candidate, max)?))
+    }
+}
+
+fn normalized<'a>(raw: &'a Value) -> Option<Ev<'a>> {
     let fields = raw.as_object()?;
-    let name = text(fields.get("name"), 256).filter(|s| !s.is_empty())?;
+    let name_text = fields.get("name").and_then(Value::as_str)?;
+    let name = if name_text.len() <= 256 {
+        if name_text.is_empty() {
+            return None;
+        }
+        std::borrow::Cow::Borrowed(name_text)
+    } else {
+        std::borrow::Cow::Owned(text(fields.get("name"), 256).filter(|s| !s.is_empty())?)
+    };
     let ts = num(fields.get("ts"))?;
+    let args: &'a Value = fields
+        .get("args")
+        .filter(|a| a.is_object())
+        .unwrap_or(&EMPTY_ARGS);
+    let frame = borrowed_text(args.get("frame"), 256)
+        .or_else(|| borrowed_text(field(args.get("data"), "frame"), 256));
+    let nav_id = borrowed_text(field(args.get("data"), "navigationId"), 256);
+    let ph_field = fields.get("ph").and_then(Value::as_str).unwrap_or("");
+    let ph = if ph_field.len() <= 4 {
+        ph_of(ph_field)
+    } else {
+        ph_of(text(fields.get("ph"), 4).as_deref().unwrap_or(""))
+    };
     Some(Ev {
         name,
-        ph: text(fields.get("ph"), 4).unwrap_or_default(),
+        ph,
         ts,
         dur: num(fields.get("dur")).unwrap_or(0.0).max(0.0),
         pid: num(fields.get("pid")).unwrap_or(0.0),
         tid: num(fields.get("tid")).unwrap_or(0.0),
-        args: fields
-            .get("args")
-            .filter(|a| a.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({})),
+        args,
+        frame,
+        nav_id,
     })
 }
 
-pub fn trace_events_of(input: &Value) -> (Vec<Value>, bool) {
+pub fn trace_events_of(input: &Value) -> (&[Value], bool) {
     let list = input
         .as_array()
         .or_else(|| input.get("traceEvents").and_then(Value::as_array));
     let list = list.map_or(&[][..], Vec::as_slice);
     if list.len() > MAX_TRACE_EVENTS {
-        (list[..MAX_TRACE_EVENTS].to_vec(), true)
+        (&list[..MAX_TRACE_EVENTS], true)
     } else {
-        (list.to_vec(), false)
+        (list, false)
     }
 }
 
@@ -146,26 +198,27 @@ struct Navigation {
     navigation_id: Option<String>,
 }
 
-struct Model {
-    events: Vec<Ev>,
+struct Model<'a> {
+    events: Vec<Ev<'a>>,
     main_threads: HashSet<String>,
     main_frame: Option<String>,
     main_pid: Option<f64>,
     navigation: Option<Navigation>,
+    nav_wanted: Option<String>,
     origin: f64,
     end: f64,
     requests: Vec<Row>,
 }
 
-impl Model {
+impl Model<'_> {
     fn request(&self, id: &str) -> Option<&Row> {
         self.requests.iter().find(|r| r.request_id == id)
     }
 }
 
-fn in_main_frame(ev: &Ev, main_frame: &Option<String>) -> bool {
+fn in_main_frame(ev: &Ev<'_>, main_frame: &Option<String>) -> bool {
     match main_frame {
-        Some(frame) => ev.frame().as_ref() == Some(frame),
+        Some(frame) => ev.frame() == Some(frame.as_str()),
         None => {
             field(ev.data(), "isOutermostMainFrame") == Some(&Value::Bool(true))
                 || field(ev.data(), "isLoadingMainFrame") == Some(&Value::Bool(true))
@@ -173,48 +226,35 @@ fn in_main_frame(ev: &Ev, main_frame: &Option<String>) -> bool {
     }
 }
 
-fn is_main_navigation(ev: &Ev, main_frame: &Option<String>) -> bool {
+fn is_main_navigation(ev: &Ev<'_>, main_frame: &Option<String>) -> bool {
     let url = text(field(ev.data(), "documentLoaderURL"), MAX_URL);
     truthy(&url) && url.as_deref().is_some_and(http) && in_main_frame(ev, main_frame)
 }
 
-fn target_frames_of(events: &[Ev], main_frame: &Option<String>) -> HashSet<String> {
+fn link_frame(
+    children: &mut HashMap<String, Vec<String>>,
+    id: Option<String>,
+    parent: Option<String>,
+) {
+    if let (Some(id), Some(parent)) = (
+        id.filter(|s| !s.is_empty()),
+        parent.filter(|s| !s.is_empty()),
+    ) {
+        let list = children.entry(parent).or_default();
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    }
+}
+
+fn target_frames_of(
+    children: &HashMap<String, Vec<String>>,
+    main_frame: &Option<String>,
+) -> HashSet<String> {
     let mut frames = HashSet::new();
     let Some(main) = main_frame else {
         return frames;
     };
-    let mut children: HashMap<String, Vec<String>> = HashMap::new();
-    let mut link = |id: Option<String>, parent: Option<String>| {
-        if let (Some(id), Some(parent)) = (
-            id.filter(|s| !s.is_empty()),
-            parent.filter(|s| !s.is_empty()),
-        ) {
-            let list = children.entry(parent).or_default();
-            if !list.contains(&id) {
-                list.push(id);
-            }
-        }
-    };
-    for ev in events {
-        if ev.name == "TracingStartedInBrowser" {
-            for frame in field(ev.data(), "frames")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                link(
-                    text(field(Some(frame), "frame"), 256),
-                    text(field(Some(frame), "parent"), 256),
-                );
-            }
-        }
-        if ev.name == "FrameCommittedInBrowser" {
-            link(
-                text(field(ev.data(), "frame"), 256),
-                text(field(ev.data(), "parent"), 256),
-            );
-        }
-    }
     let mut queue = vec![main.clone()];
     while let Some(frame) = queue.pop() {
         if !frames.insert(frame.clone()) {
@@ -225,15 +265,21 @@ fn target_frames_of(events: &[Ev], main_frame: &Option<String>) -> HashSet<Strin
     frames
 }
 
-fn requests_of(events: &[Ev], targets: &HashSet<String>) -> Vec<Row> {
+fn requests_of(events: &[Ev<'_>], targets: &HashSet<String>) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for ev in events {
+        if &*ev.name != "ResourceSendRequest"
+            && &*ev.name != "ResourceReceiveResponse"
+            && &*ev.name != "ResourceFinish"
+        {
+            continue;
+        }
         let data = ev.data();
         let Some(id) = text(field(data, "requestId"), 256).filter(|s| !s.is_empty()) else {
             continue;
         };
-        if ev.name == "ResourceSendRequest" {
+        if &*ev.name == "ResourceSendRequest" {
             let Some(url) = text(field(data, "url"), MAX_URL).filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -265,7 +311,7 @@ fn requests_of(events: &[Ev], targets: &HashSet<String>) -> Vec<Row> {
             continue;
         };
         let row = &mut rows[at];
-        if ev.name == "ResourceReceiveResponse" {
+        if &*ev.name == "ResourceReceiveResponse" {
             row.status = num(field(data, "statusCode"));
             row.mime_type = text(field(data, "mimeType"), 128);
             let timing = field(data, "timing");
@@ -275,7 +321,7 @@ fn requests_of(events: &[Ev], targets: &HashSet<String>) -> Vec<Row> {
                 (Some(rt), Some(he)) if he >= 0.0 => (rt * 1000.0 + he) * 1000.0,
                 _ => ev.ts,
             });
-        } else if ev.name == "ResourceFinish" {
+        } else if &*ev.name == "ResourceFinish" {
             let finish = num(field(data, "finishTime"));
             row.finish_ts = Some(match finish {
                 Some(f) if f > 0.0 => f * 1_000_000.0,
@@ -292,20 +338,21 @@ fn key(pid: f64, tid: f64) -> String {
     format!("{}:{}", js_text(pid), js_text(tid))
 }
 
-fn build_model(raw: &[Value]) -> Model {
-    let mut events: Vec<Ev> = raw.iter().filter_map(normalized).collect();
+fn build_model(raw: &[Value]) -> Model<'_> {
+    let mut events: Vec<Ev<'_>> = raw.iter().filter_map(normalized).collect();
     events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let mut main_threads = HashSet::new();
     let mut main_frame: Option<String> = None;
     let mut main_pid: Option<f64> = None;
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
     for ev in &events {
-        if ev.ph == "M"
-            && ev.name == "thread_name"
+        if ev.ph == Ph::Meta
+            && &*ev.name == "thread_name"
             && ev.args.get("name") == Some(&json!("CrRendererMain"))
         {
             main_threads.insert(key(ev.pid, ev.tid));
         }
-        if ev.name == "TracingStartedInBrowser" && main_frame.is_none() {
+        if &*ev.name == "TracingStartedInBrowser" && main_frame.is_none() {
             let top = field(ev.data(), "frames")
                 .and_then(Value::as_array)
                 .and_then(|frames| {
@@ -319,10 +366,31 @@ fn build_model(raw: &[Value]) -> Model {
             main_frame = text(field(top, "frame"), 256);
             main_pid = num(field(top, "processId"));
         }
+        if &*ev.name == "TracingStartedInBrowser" {
+            for frame in field(ev.data(), "frames")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                link_frame(
+                    &mut children,
+                    text(field(Some(frame), "frame"), 256),
+                    text(field(Some(frame), "parent"), 256),
+                );
+            }
+        }
+        if &*ev.name == "FrameCommittedInBrowser" {
+            link_frame(
+                &mut children,
+                text(field(ev.data(), "frame"), 256),
+                text(field(ev.data(), "parent"), 256),
+            );
+        }
     }
     let mut navigation = None;
-    for ev in &events {
-        if ev.name != "navigationStart" {
+    let mut nav_index = 0usize;
+    for (index, ev) in events.iter().enumerate() {
+        if &*ev.name != "navigationStart" {
             continue;
         }
         let url = text(field(ev.data(), "documentLoaderURL"), MAX_URL);
@@ -332,85 +400,91 @@ fn build_model(raw: &[Value]) -> Model {
         {
             continue;
         }
+        nav_index = index;
         navigation = Some(Navigation {
             ts: ev.ts,
             url: url.unwrap_or_default(),
             navigation_id: text(field(ev.data(), "navigationId"), 256),
         });
         if main_frame.is_none() {
-            main_frame = ev.frame();
+            main_frame = ev.frame().map(str::to_owned);
         }
         main_pid = Some(ev.pid);
         break;
     }
-    let targets = target_frames_of(&events, &main_frame);
+    let targets = target_frames_of(&children, &main_frame);
     if let Some(nav) = &navigation {
         let started = nav.ts;
-        let until = events
+        let until = events[nav_index + 1..]
             .iter()
             .find(|ev| {
-                ev.name == "navigationStart" && ev.ts > started && in_main_frame(ev, &main_frame)
+                &*ev.name == "navigationStart" && ev.ts > started && in_main_frame(ev, &main_frame)
             })
             .map_or(f64::INFINITY, |ev| ev.ts);
         let from = started - NAVIGATION_SLACK_US;
-        events = events
-            .into_iter()
-            .filter_map(|mut ev| {
-                if ev.ph == "M" {
-                    return Some(ev);
+        let mut kept = 0;
+        for read in 0..events.len() {
+            let keep = if events[read].ph == Ph::Meta {
+                true
+            } else if events[read].ts >= from && events[read].ts < until {
+                if events[read].ts + events[read].dur > until {
+                    events[read].dur = until - events[read].ts;
                 }
-                if ev.ts >= from && ev.ts < until {
-                    if ev.ts + ev.dur > until {
-                        ev.dur = until - ev.ts;
-                    }
-                    return Some(ev);
+                true
+            } else {
+                false
+            };
+            if keep {
+                if kept != read {
+                    events.swap(kept, read);
                 }
-                None
-            })
-            .collect();
+                kept += 1;
+            }
+        }
+        events.truncate(kept);
     }
     let origin = navigation
         .as_ref()
         .map(|nav| nav.ts)
-        .or_else(|| events.iter().find(|ev| ev.ph != "M").map(|ev| ev.ts))
+        .or_else(|| events.iter().find(|ev| ev.ph != Ph::Meta).map(|ev| ev.ts))
         .unwrap_or(0.0);
     let end = events
         .iter()
         .fold(origin, |latest, ev| latest.max(ev.ts + ev.dur));
     let requests = requests_of(&events, &targets);
+    let nav_wanted = navigation
+        .as_ref()
+        .and_then(|n| n.navigation_id.clone())
+        .filter(|s| !s.is_empty());
     Model {
         events,
         main_threads,
         main_frame,
         main_pid,
         navigation,
+        nav_wanted,
         origin,
         end,
         requests,
     }
 }
 
-fn for_navigation(model: &Model, ev: &Ev) -> bool {
-    let nav_id = text(field(ev.data(), "navigationId"), 256);
-    if let Some(wanted) = model
-        .navigation
-        .as_ref()
-        .and_then(|n| n.navigation_id.clone())
-        .filter(|s| !s.is_empty())
-        && truthy(&nav_id)
+fn for_navigation(model: &Model<'_>, ev: &Ev<'_>) -> bool {
+    if let Some(wanted) = model.nav_wanted.as_deref()
+        && ev.nav_id.as_deref().is_some_and(|n| !n.is_empty())
     {
-        return nav_id.as_deref() == Some(wanted.as_str());
+        return ev.nav_id.as_deref() == Some(wanted);
     }
     if let Some(frame) = model.main_frame.as_ref().filter(|f| !f.is_empty()) {
-        return ev.frame().as_ref() == Some(frame)
+        return ev.frame() == Some(frame.as_str())
             || field(ev.data(), "isOutermostMainFrame") == Some(&Value::Bool(true));
     }
     true
 }
 
-fn fcp_of(model: &Model) -> Option<&Ev> {
+fn fcp_of<'a, 'm>(model: &'m Model<'a>) -> Option<&'m Ev<'a>> {
     model.events.iter().find(|ev| {
-        ev.name == "firstContentfulPaint" && ev.ts >= model.origin && for_navigation(model, ev)
+        &*ev.name == "firstContentfulPaint" && ev.ts >= model.origin && for_navigation(model, ev)
     })
 }
 
@@ -422,20 +496,20 @@ struct Lcp {
     url: Option<String>,
 }
 
-fn in_renderer(model: &Model, ev: &Ev) -> bool {
+fn in_renderer(model: &Model<'_>, ev: &Ev<'_>) -> bool {
     model.main_pid.is_none_or(|pid| ev.pid == pid)
         && model
             .main_frame
             .as_ref()
-            .is_none_or(|frame| ev.frame().as_ref() == Some(frame))
+            .is_none_or(|frame| ev.frame() == Some(frame.as_str()))
 }
 
-fn lcp_of(model: &Model) -> Option<Lcp> {
+fn lcp_of(model: &Model<'_>) -> Option<Lcp> {
     let mut found: Option<Lcp> = None;
     let mut index = -1.0;
     let mut image_urls: HashMap<u64, String> = HashMap::new();
     for ev in &model.events {
-        if ev.name == "LargestImagePaint::Candidate"
+        if &*ev.name == "LargestImagePaint::Candidate"
             && ev.ts >= model.origin
             && in_renderer(model, ev)
         {
@@ -451,11 +525,11 @@ fn lcp_of(model: &Model) -> Option<Lcp> {
         {
             continue;
         }
-        if ev.name == "largestContentfulPaint::Invalidate" {
+        if &*ev.name == "largestContentfulPaint::Invalidate" {
             found = None;
             index = -1.0;
         }
-        if ev.name != "largestContentfulPaint::Candidate" {
+        if &*ev.name != "largestContentfulPaint::Candidate" {
             continue;
         }
         let data = ev.data();
@@ -481,7 +555,7 @@ fn lcp_of(model: &Model) -> Option<Lcp> {
     found
 }
 
-fn document_request(model: &Model) -> Option<&Row> {
+fn document_request<'a, 'm>(model: &'m Model<'a>) -> Option<&'m Row> {
     let nav = model.navigation.as_ref()?;
     if let Some(loader) = nav.navigation_id.as_ref().filter(|s| !s.is_empty())
         && let Some(row) = model.request(loader)
@@ -518,11 +592,11 @@ fn metric(us: Option<f64>, limits: (f64, f64)) -> Value {
     }
 }
 
-fn rel(model: &Model, ts: f64) -> Value {
+fn rel(model: &Model<'_>, ts: f64) -> Value {
     n(ms(ts - model.origin))
 }
 
-fn request_detail(model: &Model, row: &Row) -> Value {
+fn request_detail(model: &Model<'_>, row: &Row) -> Value {
     json!({
         "requestId": row.request_id,
         "url": row.url,
@@ -557,7 +631,7 @@ fn insight(
     }
 }
 
-fn lcp_insight(model: &Model, lcp: Option<&Lcp>, doc: Option<&Row>) -> Option<Insight> {
+fn lcp_insight(model: &Model<'_>, lcp: Option<&Lcp>, doc: Option<&Row>) -> Option<Insight> {
     let lcp = lcp?;
     let lcp_us = lcp.ts - model.origin;
     let ttfb_end = doc.and_then(|d| d.headers_end_ts);
@@ -642,16 +716,16 @@ struct Shift {
     nodes: Vec<f64>,
 }
 
-fn shifts_of(model: &Model) -> Vec<Shift> {
+fn shifts_of(model: &Model<'_>) -> Vec<Shift> {
     let mut shifts = Vec::new();
     for ev in &model.events {
-        if ev.name != "LayoutShift" || ev.ts < model.origin {
+        if &*ev.name != "LayoutShift" || ev.ts < model.origin {
             continue;
         }
         if let (Some(main), Some(frame)) = (
             model.main_frame.as_ref().filter(|f| !f.is_empty()),
             ev.frame().filter(|f| !f.is_empty()),
-        ) && frame != *main
+        ) && frame != main.as_str()
         {
             continue;
         }
@@ -711,7 +785,7 @@ fn font_or_image(mime: &Option<String>) -> bool {
 }
 
 fn cls_insight(
-    model: &Model,
+    model: &Model<'_>,
     shifts: &[Shift],
     window: &(f64, std::ops::Range<usize>),
 ) -> Option<Insight> {
@@ -783,11 +857,14 @@ struct Interaction {
     node_id: Option<f64>,
 }
 
-fn interactions_of(model: &Model) -> Vec<Interaction> {
+fn interactions_of(model: &Model<'_>) -> Vec<Interaction> {
     let mut order: Vec<u64> = Vec::new();
     let mut by_id: HashMap<u64, Interaction> = HashMap::new();
     for ev in &model.events {
-        if ev.name != "EventTiming" || (ev.ph != "b" && ev.ph != "X") || ev.ts < model.origin {
+        if &*ev.name != "EventTiming"
+            || (ev.ph != Ph::Begin && ev.ph != Ph::Complete)
+            || ev.ts < model.origin
+        {
             continue;
         }
         if model.main_pid.is_some_and(|pid| ev.pid != pid) {
@@ -855,7 +932,7 @@ fn inp_of(interactions: &[Interaction]) -> Option<Interaction> {
     Some(sorted[at].clone())
 }
 
-fn inp_insight(model: &Model, inp: Option<&Interaction>, count: usize) -> Option<Insight> {
+fn inp_insight(model: &Model<'_>, inp: Option<&Interaction>, count: usize) -> Option<Insight> {
     let inp = inp?;
     let rating = rate(inp.duration, INP);
     let phases = [
@@ -920,14 +997,14 @@ const ATTRIBUTABLE: &[&str] = &[
     "RunMicrotasks",
 ];
 
-fn long_tasks_of(model: &Model) -> Vec<&Ev> {
+fn long_tasks_of<'a, 'm>(model: &'m Model<'a>) -> Vec<&'m Ev<'a>> {
     model
         .events
         .iter()
         .filter(|ev| {
-            ev.ph == "X"
+            ev.ph == Ph::Complete
                 && ev.ts >= model.origin
-                && (ev.name == "RunTask" || ev.name == "ThreadControllerImpl::RunTask")
+                && (&*ev.name == "RunTask" || &*ev.name == "ThreadControllerImpl::RunTask")
                 && ev.dur > LONG_TASK_US
                 && (model.main_threads.is_empty()
                     || model.main_threads.contains(&key(ev.pid, ev.tid)))
@@ -936,17 +1013,14 @@ fn long_tasks_of(model: &Model) -> Vec<&Ev> {
         .collect()
 }
 
-fn attribution(model: &Model, task: &Ev) -> Value {
-    let mut best: Option<&Ev> = None;
-    for ev in &model.events {
+fn attribution(model: &Model<'_>, task: &Ev<'_>) -> Value {
+    let mut best: Option<&Ev<'_>> = None;
+    let start = model.events.partition_point(|ev| ev.ts < task.ts);
+    for ev in &model.events[start..] {
         if ev.ts > task.ts + task.dur {
             break;
         }
-        if ev.ts < task.ts
-            || ev.pid != task.pid
-            || ev.tid != task.tid
-            || !ATTRIBUTABLE.contains(&ev.name.as_str())
-        {
+        if ev.pid != task.pid || ev.tid != task.tid || !ATTRIBUTABLE.contains(&ev.name.as_ref()) {
             continue;
         }
         if best.is_none_or(|b| ev.dur > b.dur) {
@@ -965,9 +1039,9 @@ fn attribution(model: &Model, task: &Ev) -> Value {
 }
 
 fn long_task_insight(
-    model: &Model,
-    tasks: &[&Ev],
-    fcp: Option<&Ev>,
+    model: &Model<'_>,
+    tasks: &[&Ev<'_>],
+    fcp: Option<&Ev<'_>>,
 ) -> (Option<Insight>, Option<f64>) {
     let from = fcp.map_or(model.origin, |f| f.ts);
     let tbt: f64 = tasks
@@ -980,7 +1054,7 @@ fn long_task_insight(
     if tasks.is_empty() {
         return (None, (!model.events.is_empty()).then_some(0.0));
     }
-    let mut top: Vec<&&Ev> = tasks.iter().collect();
+    let mut top = tasks.iter().collect::<Vec<_>>();
     top.sort_by(|a, b| b.dur.total_cmp(&a.dur));
     top.truncate(MAX_LISTED);
     let rating = rate(ms(tbt), TBT);
@@ -1026,7 +1100,11 @@ fn blocked_span(rows: &[&Row], from: f64, limit: f64) -> f64 {
     total
 }
 
-fn render_blocking_insight(model: &Model, fcp: Option<&Ev>, doc: Option<&Row>) -> Option<Insight> {
+fn render_blocking_insight(
+    model: &Model<'_>,
+    fcp: Option<&Ev<'_>>,
+    doc: Option<&Row>,
+) -> Option<Insight> {
     let limit = fcp.map_or(model.end, |f| f.ts);
     let mut rows: Vec<&Row> = model
         .requests
@@ -1071,7 +1149,7 @@ fn render_blocking_insight(model: &Model, fcp: Option<&Ev>, doc: Option<&Row>) -
     ))
 }
 
-fn document_insight(model: &Model, doc: Option<&Row>) -> Option<Insight> {
+fn document_insight(model: &Model<'_>, doc: Option<&Row>) -> Option<Insight> {
     let doc = doc?;
     let end = doc.headers_end_ts?;
     let ttfb = (end - model.origin).max(0.0);
@@ -1106,7 +1184,7 @@ fn document_insight(model: &Model, doc: Option<&Row>) -> Option<Insight> {
     ))
 }
 
-fn network_insight(model: &Model, lcp: Option<&Lcp>) -> Option<Insight> {
+fn network_insight(model: &Model<'_>, lcp: Option<&Lcp>) -> Option<Insight> {
     let limit = lcp.map_or(model.end, |l| l.ts);
     let rows: Vec<&Row> = model
         .requests
@@ -1165,7 +1243,11 @@ fn rank(rating: &str) -> u8 {
 
 pub fn analyze_trace(input: &Value) -> Value {
     let (raw, truncated) = trace_events_of(input);
-    let model = build_model(&raw);
+    analyze_events(raw, truncated)
+}
+
+pub fn analyze_events(raw: &[Value], truncated: bool) -> Value {
+    let model = build_model(raw);
     let fcp = fcp_of(&model);
     let lcp = lcp_of(&model);
     let doc = document_request(&model);

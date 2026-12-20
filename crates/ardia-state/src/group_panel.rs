@@ -50,17 +50,19 @@ pub fn by_recent_use(mut rows: Vec<PanelTab>) -> Vec<PanelTab> {
     rows
 }
 
-fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
+fn words(lowered: &str) -> Vec<&str> {
+    lowered
         .split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit())
         .filter(|w| !w.is_empty())
-        .map(str::to_owned)
         .collect()
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
     let mut wanted = needle.chars().peekable();
-    for c in haystack.chars() {
+    for c in haystack
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
         if wanted.peek() == Some(&c) {
             wanted.next();
         }
@@ -68,28 +70,22 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     wanted.peek().is_none()
 }
 
-pub fn fuzzy_score(query: &str, text: &str) -> f64 {
-    let q = query.trim().to_lowercase();
-    let t = text.to_lowercase();
+fn score_lowered<'a>(q: &str, q_words: impl Iterator<Item = &'a str>, t: &str) -> f64 {
     if q.is_empty() {
         return 0.0;
     }
     if t == q {
         return 1000.0;
     }
-    let tw = words(&t);
-    let mut score: f64 = if t.starts_with(&q) { 200.0 } else { 0.0 };
-    let squashed: String = t
-        .chars()
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        .collect();
-    for token in words(&q) {
+    let tw = words(t);
+    let mut score: f64 = if t.starts_with(q) { 200.0 } else { 0.0 };
+    for token in q_words {
         let len = token.chars().count() as f64;
-        if let Some(i) = tw.iter().position(|w| w.starts_with(&token)) {
+        if let Some(i) = tw.iter().position(|w| w.starts_with(token)) {
             score += 60.0 + len * 4.0 - i as f64 * 2.0;
-        } else if len >= 3.0 && t.contains(&token) {
+        } else if len >= 3.0 && t.contains(token) {
             score += 25.0 + len;
-        } else if len >= 2.0 && is_subsequence(&token, &squashed) {
+        } else if len >= 2.0 && is_subsequence(token, t) {
             score += 8.0;
         } else {
             return 0.0;
@@ -98,20 +94,121 @@ pub fn fuzzy_score(query: &str, text: &str) -> f64 {
     score - tw.len() as f64
 }
 
-pub fn matching_rows(query: &str, rows: &[PanelTab]) -> Vec<PanelTab> {
-    let q = query.trim().to_lowercase();
+fn ascii_contains(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()))
+}
+
+fn ascii_subsequence(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    let mut at = 0;
+    for byte in haystack.bytes() {
+        if at < needle.len() && byte.to_ascii_lowercase() == needle[at] {
+            at += 1;
+        }
+    }
+    at == needle.len()
+}
+
+fn score_ascii<'a>(q: &str, q_words: impl Iterator<Item = &'a str>, t: &str) -> f64 {
     if q.is_empty() {
+        return 0.0;
+    }
+    if t.eq_ignore_ascii_case(q) {
+        return 1000.0;
+    }
+    let tw: Vec<&str> = t
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut score: f64 = if t.len() >= q.len() && t[..q.len()].eq_ignore_ascii_case(q) {
+        200.0
+    } else {
+        0.0
+    };
+    for token in q_words {
+        let len = token.len() as f64;
+        if let Some(i) = tw
+            .iter()
+            .position(|w| w.len() >= token.len() && w[..token.len()].eq_ignore_ascii_case(token))
+        {
+            score += 60.0 + len * 4.0 - i as f64 * 2.0;
+        } else if len >= 3.0 && ascii_contains(t, token) {
+            score += 25.0 + len;
+        } else if len >= 2.0 && ascii_subsequence(t, token) {
+            score += 8.0;
+        } else {
+            return 0.0;
+        }
+    }
+    score - tw.len() as f64
+}
+
+pub fn fuzzy_score(query: &str, text: &str) -> f64 {
+    FuzzyQuery::new(query).score_text(text)
+}
+
+pub struct FuzzyQuery {
+    lowered: String,
+    words: Vec<String>,
+}
+
+impl FuzzyQuery {
+    pub fn new(query: &str) -> Self {
+        let lowered = query.trim().to_lowercase();
+        let words = words(&lowered).into_iter().map(str::to_owned).collect();
+        Self { lowered, words }
+    }
+
+    pub fn score(&self, lowered_text: &str) -> f64 {
+        score_lowered(
+            &self.lowered,
+            self.words.iter().map(String::as_str),
+            lowered_text,
+        )
+    }
+
+    pub fn score_text(&self, text: &str) -> f64 {
+        if self.lowered.is_ascii() && text.is_ascii() {
+            score_ascii(&self.lowered, self.words.iter().map(String::as_str), text)
+        } else {
+            self.score(&text.to_lowercase())
+        }
+    }
+}
+
+fn contains_lowered(q_lowered: &str, text: &str) -> bool {
+    if q_lowered.is_ascii() && text.is_ascii() {
+        ascii_contains(text, q_lowered)
+    } else {
+        text.to_lowercase().contains(q_lowered)
+    }
+}
+
+pub fn matching_rows(query: &str, rows: &[PanelTab]) -> Vec<PanelTab> {
+    let prepared = FuzzyQuery::new(query);
+    if prepared.lowered.is_empty() {
         return rows.to_vec();
     }
+    let q = &prepared.lowered;
     let mut scored: Vec<(f64, usize, &PanelTab)> = rows
         .iter()
         .enumerate()
         .filter_map(|(order, row)| {
-            let score = fuzzy_score(&q, &row.title)
-                .max(fuzzy_score(&q, &host_of(&row.url)) * 0.9)
-                .max(fuzzy_score(&q, &row.url) * 0.6);
-            let contains =
-                row.title.to_lowercase().contains(&q) || row.url.to_lowercase().contains(&q);
+            let host = host_of(&row.url);
+            let score = prepared
+                .score_text(&row.title)
+                .max(prepared.score(&host) * 0.9)
+                .max(prepared.score_text(&row.url) * 0.6);
+            let contains = contains_lowered(q, &row.title) || contains_lowered(q, &row.url);
             let score = if score > 0.0 {
                 score
             } else if contains {

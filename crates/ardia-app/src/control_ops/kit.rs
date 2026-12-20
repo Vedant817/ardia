@@ -107,6 +107,27 @@ pub fn failed(message: impl Into<String>) -> ControlError {
     ControlError::new("failed", message)
 }
 
+pub fn contains_lower(field: &str, query: &str) -> bool {
+    if field.is_ascii() && query.is_ascii() {
+        let haystack = field.as_bytes();
+        let needle = query.as_bytes();
+        if needle.is_empty() || needle.len() > haystack.len() {
+            return false;
+        }
+        let first = needle[0].to_ascii_lowercase();
+        let last_start = haystack.len() - needle.len();
+        haystack[..=last_start]
+            .iter()
+            .enumerate()
+            .any(|(at, byte)| {
+                byte.to_ascii_lowercase() == first
+                    && haystack[at..at + needle.len()].eq_ignore_ascii_case(needle)
+            })
+    } else {
+        field.to_lowercase().contains(query)
+    }
+}
+
 pub fn profile_arg(
     state: &BrowserState,
     id: Option<&Value>,

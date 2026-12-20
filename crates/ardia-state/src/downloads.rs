@@ -337,8 +337,11 @@ pub fn download_session(state: &BrowserState, download: &Download) -> Option<Str
     if download.off_the_record == Some(true) {
         return Some(download_profile_folder(download));
     }
-    let profile = ProfileId::new(download.profile.as_deref()?);
-    private_session(state, &profile)
+    let profile = download.profile.as_deref()?;
+    if !profile.starts_with(crate::ids::INCOGNITO_PREFIX) {
+        return None;
+    }
+    private_session(state, &ProfileId::new(profile))
 }
 
 pub fn private_session_open(state: &BrowserState, session: &str) -> bool {
@@ -348,9 +351,29 @@ pub fn private_session_open(state: &BrowserState, session: &str) -> bool {
     })
 }
 
+pub fn expected_download_folder(state: &BrowserState, profile: &ProfileId) -> Option<String> {
+    saved_profile_folder(&state.engine_profile(profile))
+}
+
+pub fn download_folder_is(download: &Download, expected: &str) -> bool {
+    let raw = download.profile.as_deref().unwrap_or("");
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let folder = trimmed
+        .rsplit_once(['/', '\\'])
+        .map_or(trimmed, |(_, folder)| folder);
+    if folder.is_empty() {
+        expected == "Default"
+    } else if folder == "Default" || folder.starts_with("Profile ") {
+        folder == expected
+    } else {
+        expected.strip_prefix("Profile ") == Some(folder)
+    }
+}
+
 pub fn download_belongs_to(state: &BrowserState, download: &Download, profile: &ProfileId) -> bool {
-    saved_profile_folder(&state.engine_profile(profile)).as_deref()
-        == Some(download_profile_folder(download).as_str())
+    expected_download_folder(state, profile)
+        .as_deref()
+        .is_some_and(|expected| download_folder_is(download, expected))
 }
 
 pub fn download_visible_in(state: &BrowserState, download: &Download, window: &WindowId) -> bool {

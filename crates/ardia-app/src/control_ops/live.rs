@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use ardia_state::live::query::{PullRequestQuery, UnknownTerm};
@@ -7,8 +8,8 @@ use ardia_state::live::{
 use serde_json::{Map, Value, json};
 
 use super::kit::{
-    ANY_WINDOW, PAGE_BYTE_BUDGET, bad, didnt, expect, failed, no_window, now, or_done, page,
-    profile_arg, refused, shown, window_or_focused,
+    ANY_WINDOW, PAGE_BYTE_BUDGET, bad, didnt, expect, failed, no_window, now, or_done, profile_arg,
+    refused, shown, window_or_focused,
 };
 use super::schema;
 use super::table::{Done, SocketMethod, method};
@@ -138,45 +139,63 @@ fn sendable(item: &LiveItem) -> Value {
     json!({ "id": item.id, "source": item.source.key(), "oversized": true })
 }
 
-fn items(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
-    let l = hub()?.snapshot();
-    let f = folder_of(&l, p.get("folder"))?;
-    let done = l.completed.get(&f.id).cloned().unwrap_or_default();
-    let completed: std::collections::HashSet<String> =
-        done.iter().map(|d| d.item.id.clone()).collect();
-    let unread: std::collections::HashSet<String> = l
-        .unread
-        .get(&f.id)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let mut seen = std::collections::HashSet::new();
+fn items_in(l: &LiveState, folder_id: &str, offset: usize, limit: usize) -> (Vec<Value>, usize) {
+    let empty_items: Vec<LiveItem> = Vec::new();
+    let listed = l.items.get(folder_id).unwrap_or(&empty_items);
+    let hidden = l.hidden.get(folder_id).unwrap_or(&empty_items);
+    let empty_done: Vec<ardia_state::live::CompletedItem> = Vec::new();
+    let done = l.completed.get(folder_id).unwrap_or(&empty_done);
+    let empty_ids: Vec<String> = Vec::new();
+    let unread_list = l.unread.get(folder_id).unwrap_or(&empty_ids);
+    let unread: HashSet<&str> = unread_list.iter().map(String::as_str).collect();
+    let completed: HashSet<&str> = done.iter().map(|d| d.item.id.as_str()).collect();
+    let window = offset..offset.saturating_add(limit);
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut rows = Vec::new();
-    let listed = l.items.get(&f.id).cloned().unwrap_or_default();
-    let hidden = l.hidden.get(&f.id).cloned().unwrap_or_default();
+    let mut total = 0usize;
     for (shown, item) in listed
         .iter()
         .map(|i| ("listed", i))
         .chain(hidden.iter().map(|i| ("hidden", i)))
-        .filter(|(_, i)| !completed.contains(&i.id))
     {
-        if seen.insert(item.id.clone()) {
-            rows.push(json!({ "item": sendable(item), "shown": shown, "unread": unread.contains(&item.id), "completed": null }));
+        if completed.contains(item.id.as_str()) || !seen.insert(item.id.as_str()) {
+            continue;
         }
+        if window.contains(&total) {
+            rows.push(json!({ "item": sendable(item), "shown": shown, "unread": unread.contains(item.id.as_str()), "completed": null }));
+        }
+        total += 1;
     }
-    for d in &done {
-        if seen.insert(d.item.id.clone()) {
+    for d in done {
+        if !seen.insert(d.item.id.as_str()) {
+            continue;
+        }
+        if window.contains(&total) {
             rows.push(json!({
                 "item": sendable(&d.item),
                 "shown": "completed",
-                "unread": unread.contains(&d.item.id),
+                "unread": unread.contains(d.item.id.as_str()),
                 "completed": { "state": serde_json::to_value(d.state).unwrap_or_default(), "at": d.at },
             }));
         }
+        total += 1;
     }
+    (crate::control_ops::targets::within_budget(rows), total)
+}
+
+fn items(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
+    let l = hub()?.snapshot();
+    let f = folder_of(&l, p.get("folder"))?;
+    let offset = p.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let (rows, total) = items_in(&l, &f.id, offset, limit);
+    let next = offset + rows.len();
     let _ = c;
-    Ok(page(rows, p))
+    Ok(json!({
+        "items": rows,
+        "total": total,
+        "nextOffset": if next < total { Value::from(next) } else { Value::Null },
+    }))
 }
 
 fn kind_of(p: &Value) -> LiveFolderKind {

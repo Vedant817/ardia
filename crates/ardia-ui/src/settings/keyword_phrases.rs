@@ -1,10 +1,17 @@
 include!(concat!(env!("OUT_DIR"), "/keyword_phrases.rs"));
 
 pub fn phrases(id: &str) -> Option<&'static [&'static str]> {
-    PHRASES
-        .iter()
-        .find(|(known, _)| *known == id)
-        .map(|(_, phrases)| *phrases)
+    static BY_ID: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, &'static [&'static str]>,
+    > = std::sync::OnceLock::new();
+    let by_id = BY_ID.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        for (known, phrases) in PHRASES {
+            map.entry(*known).or_insert(*phrases);
+        }
+        map
+    });
+    by_id.get(id).copied()
 }
 
 #[cfg(test)]

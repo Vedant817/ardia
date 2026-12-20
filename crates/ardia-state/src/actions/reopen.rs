@@ -160,11 +160,9 @@ impl Tx<'_> {
         {
             return Err(ActionError::Invalid("the window changed since the clear"));
         }
-        if !snapshot
-            .closed_entry_ids
-            .iter()
-            .all(|id| self.s.closed.tabs.iter().any(|c| c.id == *id))
-        {
+        let closed_ids: HashSet<EntryId> = snapshot.closed_entry_ids.iter().cloned().collect();
+        let present_closed: HashSet<&EntryId> = self.s.closed.tabs.iter().map(|c| &c.id).collect();
+        if !closed_ids.iter().all(|id| present_closed.contains(id)) {
             Arc::make_mut(&mut self.s.cleared).shift_remove(window);
             return Err(ActionError::Invalid(
                 "those tabs were already reopened or forgotten",
@@ -172,9 +170,11 @@ impl Tx<'_> {
         }
         Arc::make_mut(&mut self.s.cleared).shift_remove(window);
         let closed = self.closed_mut();
-        closed
-            .tabs
-            .retain(|c| !snapshot.closed_entry_ids.contains(&c.id));
+        closed.tabs.retain(|c| !closed_ids.contains(&c.id));
+        let mut order_index: HashMap<&TabId, usize> = HashMap::default();
+        for (index, tab_id) in snapshot.tab_order.iter().enumerate() {
+            order_index.entry(tab_id).or_insert(index);
+        }
         let mut restored = Vec::new();
         for entry in &snapshot.entries {
             let original = entry
@@ -183,7 +183,7 @@ impl Tx<'_> {
                 .filter(|id| !self.s.tabs.contains_key(id));
             let index = original
                 .as_ref()
-                .and_then(|id| snapshot.tab_order.iter().position(|t| t == id));
+                .and_then(|id| order_index.get(id).copied());
             let Ok(new) = self.new_tab(
                 window,
                 NewTab {
@@ -244,7 +244,7 @@ impl Tx<'_> {
             depth
         };
         let mut parents_first: Vec<&TabGroup> = snapshot.groups.iter().collect();
-        parents_first.sort_by_key(|g| saved_depth(g));
+        parents_first.sort_by_cached_key(|g| saved_depth(g));
         for g in parents_first {
             let members: Vec<TabId> = g
                 .tab_ids
@@ -258,8 +258,9 @@ impl Tx<'_> {
             match groups.get_mut(&g.id) {
                 Some(current) if current.window_id == *window => {
                     let current = Arc::make_mut(current);
+                    let mut present: HashSet<TabId> = current.tab_ids.iter().cloned().collect();
                     for t in members {
-                        if !current.tab_ids.contains(&t) {
+                        if present.insert(t.clone()) {
                             current.tab_ids.push(t);
                         }
                     }
@@ -294,9 +295,8 @@ impl Tx<'_> {
             }
         }
         if let Some(w) = self.window_mut(window) {
-            let order = &snapshot.tab_order;
             w.tab_ids
-                .sort_by_key(|t| order.iter().position(|o| o == t).unwrap_or(usize::MAX));
+                .sort_by_cached_key(|t| order_index.get(t).copied().unwrap_or(usize::MAX));
         }
         self.reorder_window(window);
         if let Some(selected) = snapshot

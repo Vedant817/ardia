@@ -7,7 +7,7 @@ use ardia_state::actions::Action;
 use ardia_ui::host::ClearBrowsingData;
 use serde_json::{Value, json};
 
-use super::kit::{bad, didnt, failed, now, or_done, page, profile_arg};
+use super::kit::{bad, contains_lower, didnt, failed, now, or_done, page, profile_arg};
 use super::schema;
 use super::table::{Done, SocketMethod, method};
 use crate::control_scope::PerScope;
@@ -106,34 +106,17 @@ struct Visited {
     last_visit: i64,
 }
 
-fn visited(row: &Value) -> Option<Visited> {
-    let url = row.get("u").and_then(Value::as_str)?.to_owned();
-    if !crate::history_sync::is_web_page_url(&url) {
-        return None;
+fn visit_times(row: &Value) -> (i64, u64) {
+    let mut last: Option<i64> = None;
+    let mut count = 0u64;
+    if let Some(values) = row.get("v").and_then(Value::as_array) {
+        for value in values.iter().filter_map(Value::as_f64) {
+            let at = value as i64;
+            last = Some(last.map_or(at, |current| current.max(at)));
+            count += 1;
+        }
     }
-    let times: Vec<i64> = row
-        .get("v")
-        .and_then(Value::as_array)
-        .map(|v| {
-            v.iter()
-                .filter_map(Value::as_f64)
-                .map(|t| t as i64)
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(Visited {
-        title: row
-            .get("t")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        visits: row
-            .get("n")
-            .and_then(Value::as_u64)
-            .unwrap_or(times.len() as u64),
-        last_visit: times.iter().copied().max().unwrap_or(0),
-        url,
-    })
+    (last.unwrap_or(0), count)
 }
 
 #[derive(Clone)]
@@ -174,20 +157,39 @@ impl Search {
         let mut pages = 0;
         let mut hit_count = 0;
         let mut rows = Vec::new();
-        for row in raw.iter().take(MAX_RAW_HISTORY_ROWS).filter_map(visited) {
-            pages += 1;
-            if pages <= HISTORY_SCAN
-                && self.since.is_none_or(|s| row.last_visit as f64 >= s)
-                && self.until.is_none_or(|u| row.last_visit as f64 <= u)
-                && (self.query.is_empty()
-                    || row.title.to_lowercase().contains(&self.query)
-                    || row.url.to_lowercase().contains(&self.query))
-            {
-                if hit_count >= self.offset && rows.len() < self.limit {
-                    rows.push(row);
-                }
-                hit_count += 1;
+        for row in raw.iter().take(MAX_RAW_HISTORY_ROWS) {
+            let Some(url) = row.get("u").and_then(Value::as_str) else {
+                continue;
+            };
+            if !crate::history_sync::is_web_page_url(url) {
+                continue;
             }
+            pages += 1;
+            if pages > HISTORY_SCAN {
+                continue;
+            }
+            let (last_visit, times_count) = visit_times(row);
+            if !self.since.is_none_or(|s| last_visit as f64 >= s)
+                || !self.until.is_none_or(|u| last_visit as f64 <= u)
+            {
+                continue;
+            }
+            let title = row.get("t").and_then(Value::as_str).unwrap_or_default();
+            if !self.query.is_empty()
+                && !contains_lower(title, &self.query)
+                && !contains_lower(url, &self.query)
+            {
+                continue;
+            }
+            if hit_count >= self.offset && rows.len() < self.limit {
+                rows.push(Visited {
+                    url: url.to_owned(),
+                    title: title.to_owned(),
+                    visits: row.get("n").and_then(Value::as_u64).unwrap_or(times_count),
+                    last_visit,
+                });
+            }
+            hit_count += 1;
         }
         let limited = !ended && pages < self.count();
         if limited && requested <= MAX_RAW_HISTORY_ROWS {

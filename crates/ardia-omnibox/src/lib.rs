@@ -18,6 +18,18 @@ pub use serde;
 
 pub type Millis = i64;
 
+pub(crate) fn contains_token(field: &str, token: &str) -> bool {
+    if field.is_ascii() && token.is_ascii() {
+        !token.is_empty()
+            && field
+                .as_bytes()
+                .windows(token.len())
+                .any(|window| window.eq_ignore_ascii_case(token.as_bytes()))
+    } else {
+        field.to_lowercase().contains(token)
+    }
+}
+
 pub use ids::TabId;
 
 pub use bangs::{Bang, BangMatch, BangTable, Bangs};

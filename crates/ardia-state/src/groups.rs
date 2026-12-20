@@ -300,6 +300,10 @@ fn depths(groups: &Groups) -> HashMap<&str, usize> {
         .collect()
 }
 
+pub fn group_depths(groups: &Groups) -> HashMap<&str, usize> {
+    depths(groups)
+}
+
 fn on_loops(groups: &Groups) -> HashSet<&str> {
     let mut settled: HashSet<&str> = HashSet::with_capacity(groups.len());
     let mut looped: HashSet<&str> = HashSet::new();

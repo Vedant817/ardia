@@ -127,6 +127,7 @@ pub fn plan_tidy(loose: &[TidyTab<'_>], tidy_groups: &[(String, String)]) -> Tid
         .collect();
     let mut plan = TidyPlan::default();
     let mut fresh: Vec<(String, Vec<String>)> = Vec::new();
+    let mut fresh_index: HashMap<String, usize> = HashMap::new();
     for tab in loose {
         let Some(key) = site_key(tab.url) else {
             continue;
@@ -135,9 +136,12 @@ pub fn plan_tidy(loose: &[TidyTab<'_>], tidy_groups: &[(String, String)]) -> Tid
             plan.files.push((tab.id.to_owned(), (*group).to_owned()));
             continue;
         }
-        match fresh.iter_mut().find(|(site, _)| *site == key) {
-            Some((_, ids)) => ids.push(tab.id.to_owned()),
-            None => fresh.push((key, vec![tab.id.to_owned()])),
+        match fresh_index.get(key.as_str()) {
+            Some(&index) => fresh[index].1.push(tab.id.to_owned()),
+            None => {
+                fresh_index.insert(key.clone(), fresh.len());
+                fresh.push((key, vec![tab.id.to_owned()]));
+            }
         }
     }
     plan.new_groups = fresh

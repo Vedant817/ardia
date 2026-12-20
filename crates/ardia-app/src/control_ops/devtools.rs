@@ -307,8 +307,8 @@ fn batch_commands(params: &Value) -> Result<Vec<Command>, ControlError> {
     let items = params
         .get("commands")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     items
         .iter()
         .enumerate()
@@ -359,12 +359,23 @@ struct BatchBudget {
     exhausted: bool,
 }
 
-struct ByteCounter(usize);
+struct ByteCounter {
+    count: usize,
+    limit: usize,
+}
 
 impl std::io::Write for ByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
+        match self.limit.checked_sub(self.count) {
+            Some(room) if buf.len() <= room => {
+                self.count += buf.len();
+                Ok(buf.len())
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "over byte budget",
+            )),
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -372,10 +383,35 @@ impl std::io::Write for ByteCounter {
     }
 }
 
-fn json_byte_len(value: &Value) -> usize {
-    let mut counter = ByteCounter(0);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
+fn json_min_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 1,
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => items
+            .iter()
+            .fold(2usize + items.len().saturating_sub(1), |sum, item| {
+                sum.saturating_add(json_min_len(item))
+            }),
+        Value::Object(fields) => fields.iter().fold(
+            2usize + fields.len().saturating_sub(1),
+            |sum, (key, field_value)| {
+                sum.saturating_add(key.len() + 3)
+                    .saturating_add(json_min_len(field_value))
+            },
+        ),
+    }
+}
+
+fn json_byte_len_capped(value: &Value, cap: usize) -> Option<usize> {
+    let mut counter = ByteCounter {
+        count: 0,
+        limit: cap,
+    };
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.count)
 }
 
 impl BatchBudget {
@@ -390,8 +426,12 @@ impl BatchBudget {
         if entry["error"]["code"] == "over_budget" {
             self.exhausted = true;
         }
-        let size = json_byte_len(&entry) + 1;
-        if size <= self.left {
+        let cap = self.left.saturating_sub(1);
+        let size = (json_min_len(&entry) <= cap)
+            .then(|| json_byte_len_capped(&entry, cap))
+            .flatten()
+            .map(|n| n + 1);
+        if let Some(size) = size {
             self.left -= size;
             return entry;
         }

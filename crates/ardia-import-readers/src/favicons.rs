@@ -352,10 +352,6 @@ pub mod firefox {
         None
     }
 
-    fn key(page: &str) -> String {
-        without_fragment(page).to_owned()
-    }
-
     #[derive(Clone, PartialEq, Eq, Hash)]
     enum Source {
         Page(i64),
@@ -482,23 +478,25 @@ pub mod firefox {
         let mut keys = HashSet::new();
         let mut total = 0;
         for icon in known {
-            if keys.len() >= MAXIMUM_PAGES || keys.contains(&key(&icon.page)) {
+            let page_key = without_fragment(&icon.page);
+            if keys.len() >= MAXIMUM_PAGES || keys.contains(page_key) {
                 continue;
             }
             if total + icon.png.len() > MAXIMUM_TOTAL_BYTES {
                 continue;
             }
-            keys.insert(key(&icon.page));
+            keys.insert(page_key.to_owned());
             total += icon.png.len();
             out.push(icon);
         }
         let mut wanted: Vec<Group> = Vec::new();
         let mut group_at: HashMap<String, usize> = HashMap::new();
-        for page in pages
-            .iter()
-            .filter(|p| is_web_url(p) && !keys.contains(&key(p)))
-        {
-            if let Some(&at) = group_at.get(&key(page)) {
+        for page in pages.iter().filter(|p| is_web_url(p)) {
+            let page_key = without_fragment(page);
+            if keys.contains(page_key) {
+                continue;
+            }
+            if let Some(&at) = group_at.get(page_key) {
                 if wanted[at].pages.len() < EXACT_ADDRESSES_PER_PAGE
                     && !wanted[at].pages.contains(page)
                 {
@@ -509,9 +507,9 @@ pub mod firefox {
             if keys.len() + wanted.len() >= MAXIMUM_PAGES {
                 continue;
             }
-            group_at.insert(key(page), wanted.len());
+            group_at.insert(page_key.to_owned(), wanted.len());
             wanted.push(Group {
-                key: key(page),
+                key: page_key.to_owned(),
                 pages: vec![page.clone()],
                 origin: origin(page),
             });

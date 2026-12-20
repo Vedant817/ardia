@@ -19,10 +19,18 @@ function boundedBody(body) {
 const SHELL_COUNTED = /-(?:lt|le|gt|ge)\b|\(\([^)]*[<>]/;
 const COMPARISON = /[^=<>!-][<>]=?[^=>]/;
 
+let lineOfCache = { text: null, starts: null };
 const lineOf = (text, at) => {
-  let line = 1;
-  for (let k = 0; k < at; k++) if (text.charCodeAt(k) === 10) line++;
-  return line;
+  if (lineOfCache.text !== text) lineOfCache = { text, starts: lineStarts(text) };
+  const starts = lineOfCache.starts;
+  let low = 0;
+  let high = starts.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (starts[mid] <= at) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 };
 
 function lineStarts(text) {
