@@ -1,0 +1,44 @@
+{
+ "version": 1,
+ "generatedAt": "2026-12-20T22:45:44.688Z",
+ "defaultBranch": "main",
+ "mainSha": "16e25f8a41ff2276ade18a9f54671d5bac4db2c2",
+ "autoMergeAllowed": false,
+ "prs": [
+  {
+   "number": 1,
+   "title": "Speed up measured hot paths across app, state, omnibox and tooling",
+   "url": "https://github.com/Vedant817/ardia/pull/1",
+   "author": "Vedant817",
+   "branch": "perf/local-speedups-rounds-1-42",
+   "head": "d166535feb345e154742731b0dc5f3f02e90e50d",
+   "base": "main",
+   "draft": false,
+   "updatedAt": "2026-12-20T15:37:02Z",
+   "gate": "failure",
+   "gateReasons": [
+    "Closes no issue: open one first, then put `Closes #<issue>` in the PR description (CONTRIBUTING.md, Pull requests)",
+    "Missing before/after visual proof for UI changes (attach a before/after video or screenshots in the PR body): it changes `crates/ardia-ui/src/settings/keyword_phrases.rs`, `crates/ardia-ui/src/settings/panes.rs`, `crates/ardia-ui/src/settings/rows.rs` and more",
+    "Not in the merge queue: its author adds the `land` label (`scripts/agent/land <pr>`) once it's done",
+    "Failed: CLA didn't start (run 50641733950: a workflow file error or an Actions policy stops a run before its jobs), Checks / repository, vouch and stale tests (4/4), Mobile core / Format, lint, test and deny, Stale pull requests didn't start (run 50644885709: a workflow file error or an Actions policy stops a run before its jobs), Vouch didn't start (run 50644886846: a workflow file error or an Actions policy stops a run before its jobs)",
+    "Codex left unresolved findings on this head: fix and resolve them, comment `@codex review`, or add `codex-waived` to land without it",
+    "Couldn't check whether it changes UI surfaces: its UI surface check waits until it is vouched and ready to land",
+    "Vouch hasn't labelled the author yet",
+    "Running: GPUI / GPUI Linux (x64) build, GPUI / GPUI lint (Linux), Kilo Code Review, Windows / Windows GPUI (x64 build)"
+   ],
+   "threads": 1,
+   "mergeable": "MERGEABLE",
+   "autoMerge": false,
+   "labels": [],
+   "stalled": []
+  }
+ ],
+ "actions": [],
+ "state": {
+  "stalled": {},
+  "jsonTried": {},
+  "visualByHead": {},
+  "uiSurfaceByHead": {},
+  "examinedRuns": []
+ }
+}
