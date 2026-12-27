@@ -33,6 +33,7 @@ sealed interface LinkAction {
     data class ShowTab(val id: String) : LinkAction
     data object Spaces : LinkAction
     data object SyncSettings : LinkAction
+    data object Downloads : LinkAction
     data object None : LinkAction
 }
 
@@ -78,7 +79,7 @@ object IncomingLinks {
     fun counted(intent: Intent, signed: Boolean): Counted? =
         if (signed) intent.getStringExtra(COUNT_EXTRA)?.let(Counted::ofWire)?.takeIf { it in tileCounts } else null
 
-    private val tileCounts = setOf(Counted.SearchTileTaps, Counted.VoiceTileTaps, Counted.IncognitoTileTaps)
+    private val tileCounts = setOf(Counted.SearchTileTaps, Counted.VoiceTileTaps, Counted.IncognitoTileTaps, Counted.DownloadsTileTaps)
 
     fun actionFor(link: SystemLink, source: LinkSource, state: LinkState, spaceId: String? = null): LinkAction = when (link) {
         is SystemLink.Open -> {
@@ -106,6 +107,7 @@ object IncomingLinks {
             state.syncEnabled -> LinkAction.Spaces
             else -> LinkAction.SyncSettings
         }
+        SystemLink.Downloads -> if (!state.incognitoShown || source.trusted) LinkAction.Downloads else LinkAction.None
     }
 
     fun intentFor(context: Context, link: SystemLink, counted: Counted? = null): Intent =

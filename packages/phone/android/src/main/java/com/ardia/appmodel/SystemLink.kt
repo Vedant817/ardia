@@ -16,6 +16,9 @@ sealed interface SystemLink {
 
     data object MacTabs : SystemLink
 
+    data object Downloads : SystemLink
+
+
     val uri: String
         get() = when (this) {
             is Search -> if (query.isNullOrEmpty()) "$SCHEME://search" else "$SCHEME://search?q=" + Uri.encode(query)
@@ -24,6 +27,7 @@ sealed interface SystemLink {
             is Open -> "$SCHEME://open?url=" + Uri.encode(url)
             is Tab -> "$SCHEME://tab/$id"
             MacTabs -> "$SCHEME://mac-tabs"
+            Downloads -> "$SCHEME://downloads"
         }
 
     companion object {
@@ -37,6 +41,7 @@ sealed interface SystemLink {
                 "voice" -> VoiceSearch
                 "incognito" -> Incognito
                 "mac-tabs" -> MacTabs
+                "downloads" -> Downloads
                 "open" -> parsed.getQueryParameter("url")?.takeIf(BrowserUrl::isWeb)?.let(::Open)
                 "tab" -> parsed.path?.trim('/')?.ifEmpty { null }?.let(::Tab)
                 else -> null

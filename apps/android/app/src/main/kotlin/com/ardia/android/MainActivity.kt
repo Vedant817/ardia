@@ -20,6 +20,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.ardia.android.browse.Browser
+import com.ardia.android.browse.LibrarySection
 import com.ardia.android.browse.PrivateScreen
 import com.ardia.android.browse.SearchOrigin
 import com.ardia.android.share.PhoneSpaces
@@ -260,6 +261,11 @@ class MainActivity : ComponentActivity() {
                 ready.closeLibrary()
                 ready.closeArchive()
                 ready.openSettings()
+            }
+            LinkAction.Downloads -> {
+                dismissCovers(ready)
+                ready.setIncognito(false)
+                ready.openLibrary(LibrarySection.Downloads)
             }
             LinkAction.None -> Unit
         }

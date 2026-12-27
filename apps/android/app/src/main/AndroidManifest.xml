@@ -197,6 +197,9 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/mac_tabs_widget_info" />
         </receiver>
+        <receiver
+            android:name=".browse.DownloadCancelReceiver"
+            android:exported="false" />
         <service
             android:name=".sync.SyncJobService"
             android:permission="android.permission.BIND_JOB_SERVICE"
