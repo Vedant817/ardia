@@ -54,3 +54,44 @@ object DeckPhysics {
     fun settleSpec(reduceMotion: Boolean): AnimationSpec<Float> =
         if (reduceMotion) tween(REDUCED_SETTLE_MILLIS, easing = SwiftEasing.easeOut) else settleSpring.spec(visibilityThreshold = 0.0005f)
 }
+
+data class DeckMove(val id: String, val before: String?)
+
+object DeckReorder {
+    fun move(id: String, over: String, order: List<String>): DeckMove? {
+        if (id == over) return null
+        val from = order.indexOf(id)
+        val to = order.indexOf(over)
+        if (from < 0 || to < 0) return null
+        return if (to > from) {
+            DeckMove(id, order.getOrNull(to + 1))
+        } else {
+            DeckMove(id, over)
+        }
+    }
+
+    fun restore(id: String, order: List<String>, original: List<String>): DeckMove? {
+        val at = original.indexOf(id)
+        if (at < 0 || id !in order) return null
+        val later = original.subList(at + 1, original.size).firstOrNull { it != id && it in order }
+        val current = order.indexOf(id)
+        val currentNext = order.getOrNull(current + 1)
+        if (later == currentNext) return null
+        return DeckMove(id, later)
+    }
+}
+
+class SelectionHapticGate(private val nowMs: () -> Long) {
+    private var lastFiredAt = Long.MIN_VALUE
+
+    fun tryFire(): Boolean {
+        val now = nowMs()
+        if (lastFiredAt != Long.MIN_VALUE && now - lastFiredAt < SELECTION_MIN_INTERVAL_MS) return false
+        lastFiredAt = now
+        return true
+    }
+
+    companion object {
+        const val SELECTION_MIN_INTERVAL_MS = 35L
+    }
+}

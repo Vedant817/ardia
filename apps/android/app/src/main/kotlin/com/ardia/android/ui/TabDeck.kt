@@ -8,7 +8,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -120,6 +119,7 @@ import kotlin.math.roundToInt
 import com.ardia.design.Corners
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.runtime.derivedStateOf
@@ -127,6 +127,7 @@ import androidx.compose.ui.input.pointer.positionChange
 import com.ardia.design.LocalReduceMotion
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 
 internal fun deckPlace(tab: Tab, size: IntSize, statusPx: Float, navigationPx: Float, density: Density, grid: Boolean): DeckPlace = with(density) {
     val page = DeckRect(0f, 0f, size.width.toFloat(), size.height.toFloat())
@@ -564,6 +565,55 @@ private fun TabGrid(
     val density = LocalDensity.current
     val focus = tabs.indexOfFirst { it.id == selectedId }.takeIf { it >= 0 } ?: tabs.lastIndex
     val state = rememberLazyGridState(initialFirstVisibleItemIndex = g.rowStart(focus))
+    val latestTabs by rememberUpdatedState(tabs)
+    var dragId by remember { mutableStateOf<String?>(null) }
+    var dragOrigin by remember { mutableStateOf(Offset.Zero) }
+    var dragPointer by remember { mutableStateOf(Offset.Zero) }
+    var dragOriginal by remember { mutableStateOf<List<String>>(emptyList()) }
+    val selectionGate = remember { SelectionHapticGate { System.nanoTime() / 1_000_000L } }
+    val headerPx = with(density) { TabGridGeometry.HEADER.dp.toPx() }
+    val edgePx = with(density) { 72.dp.toPx() }
+
+    fun reorderAtPointer() {
+        val id = dragId ?: return
+        val order = latestTabs.map { it.id }
+        val viewport = state.layoutInfo.viewportSize
+        val margin = edgePx * 0.75f
+        if (dragPointer.x < -margin || dragPointer.y < -margin ||
+            dragPointer.x > viewport.width + margin || dragPointer.y > viewport.height + margin
+        ) return
+        val laidOut = state.layoutInfo.visibleItemsInfo
+        val target = laidOut.firstOrNull {
+            dragPointer.x >= it.offset.x && dragPointer.x < it.offset.x + it.size.width &&
+                dragPointer.y >= it.offset.y && dragPointer.y < it.offset.y + it.size.height
+        } ?: laidOut.minByOrNull {
+            val dx = it.offset.x + it.size.width / 2f - dragPointer.x
+            val dy = it.offset.y + it.size.height / 2f - dragPointer.y
+            dx * dx + dy * dy
+        } ?: return
+        val targetId = target.key as? String ?: return
+        val move = DeckReorder.move(id, over = targetId, order = order) ?: return
+        browser.moveTab(move.id, move.before)
+        if (selectionGate.tryFire()) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+
+    LaunchedEffect(dragId) {
+        while (dragId != null) {
+            delay(16)
+            if (dragId == null) break
+            val viewport = state.layoutInfo.viewportSize.height
+            if (viewport <= 0) continue
+            val step = when {
+                dragPointer.y < edgePx -> -14f
+                dragPointer.y > viewport - edgePx -> 14f
+                else -> 0f
+            }
+            if (step != 0f) {
+                state.scrollBy(step)
+                reorderAtPointer()
+            }
+        }
+    }
     val selectedFrameRef = remember(selectedId, g) { arrayOfNulls<DeckRect>(1) }
     BackHandler(enabled = backEnabled) {
         browser.back { tab ->
@@ -613,6 +663,27 @@ private fun TabGrid(
                     groupName = groupNames[tab.id],
                     groups = groups,
                     onNewGroup = onNewGroup,
+                    onReorderStart = { point ->
+                        val item = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == tab.id }
+                        dragId = tab.id
+                        dragOriginal = latestTabs.map { it.id }
+                        dragOrigin = Offset((item?.offset?.x ?: 0).toFloat() + point.x, (item?.offset?.y ?: 0).toFloat() + headerPx + point.y)
+                        dragPointer = dragOrigin
+                    },
+                    onReorderMove = { total ->
+                        dragPointer = dragOrigin + total
+                        reorderAtPointer()
+                    },
+                    onReorderEnd = { landed ->
+                        val id = dragId
+                        if (!landed && id != null) {
+                            DeckReorder.restore(id, order = latestTabs.map { it.id }, original = dragOriginal)?.let { move ->
+                                browser.moveTab(move.id, move.before)
+                            }
+                        }
+                        dragId = null
+                        dragOriginal = emptyList()
+                    },
                     modifier = Modifier.animateItem(),
             ) {
                 if (canClose) {
@@ -650,6 +721,9 @@ private fun GridTile(
     groupName: String?,
     groups: List<TabGroup>,
     onNewGroup: (Tab) -> Unit,
+    onReorderStart: (Offset) -> Unit,
+    onReorderMove: (Offset) -> Unit,
+    onReorderEnd: (Boolean) -> Unit,
     modifier: Modifier,
     onClose: () -> Unit,
 ) {
@@ -658,11 +732,20 @@ private fun GridTile(
     val scope = rememberCoroutineScope()
     var menu by remember(tab.id) { mutableStateOf(false) }
     val swipe = remember(tab.id) { Animatable(0f) }
+    val dragX = remember(tab.id) { Animatable(0f) }
+    val dragY = remember(tab.id) { Animatable(0f) }
+    var lifted by remember(tab.id) { mutableStateOf(false) }
     val reduceMotion = LocalReduceMotion.current
     LaunchedEffect(exiting, swipe) {
-        if (exiting) swipe.snapTo(0f)
+        if (exiting) {
+            swipe.snapTo(0f)
+            dragX.snapTo(0f)
+            dragY.snapTo(0f)
+            lifted = false
+        }
     }
     val tileBoundsRef = remember(tab.id) { arrayOfNulls<DeckRect>(1) }
+    val dragCoordsRef = remember(tab.id) { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     var picture by remember(tab.id) { mutableStateOf<ImageBitmap?>(browser.pictures.cached(tab.id)) }
     LaunchedEffect(tab.snapshotFile, pictureRevision) {
         picture = browser.pictures.load(tab.id, tab.snapshotFile) ?: picture
@@ -674,8 +757,12 @@ private fun GridTile(
     Column(
         modifier
             .fillMaxWidth()
+            .zIndex(if (lifted) 1f else 0f)
             .graphicsLayer {
-                translationX = swipe.value
+                translationX = swipe.value + dragX.value
+                translationY = dragY.value
+                scaleX = if (lifted) 1.04f else 1f
+                scaleY = if (lifted) 1.04f else 1f
                 alpha = if (hidden) 0f else TabGridGeometry.swipeFade(swipe.value / density, g.columnWidth)
             }
             .pointerInput(tab.id, g, reduceMotion, exiting) {
@@ -735,6 +822,7 @@ private fun GridTile(
                     .fillMaxWidth()
                     .height(g.faceHeight.dp)
                     .onGloballyPositioned { coords ->
+                        dragCoordsRef[0] = coords
                         val pos = coords.positionInRoot()
                         val rect = DeckRect(pos.x, pos.y, coords.size.width.toFloat(), coords.size.height.toFloat())
                         tileBoundsRef[0] = rect
@@ -750,21 +838,75 @@ private fun GridTile(
                     .semantics {
                         contentDescription = "$title, ${shownHost(tab.url)}"
                         this.selected = selected
-                    }
-                    .combinedClickable(
-                        onClickLabel = "Open",
-                        onLongClickLabel = TabGroupWords.groupMenu,
-                        onLongClick = {
+                        onLongClick {
                             if (!exiting) {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 menu = true
                             }
-                        },
-                    ) {
+                            true
+                        }
+                    }
+                    .clickable(onClickLabel = "Open") {
                         if (!exiting) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             val rect = tileBoundsRef[0]
                             if (rect != null) onOpenTab(tab, rect, g.corner, 6f) else browser.showTab(tab.id)
+                        }
+                    }
+                    .pointerInput(tab.id, exiting) {
+                        if (exiting) return@pointerInput
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val pressed = awaitLongPressOrCancellation(down.id)
+                            val pressedChange = pressed ?: return@awaitEachGesture
+                            val origin = pressedChange.position
+                            val originRoot = dragCoordsRef[0]?.localToRoot(origin) ?: origin
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            fun settleDrag() {
+                                scope.launch {
+                                    coroutineScope {
+                                        launch { dragX.animateTo(0f, tween(180, easing = EmphasizedAccelerate)) }
+                                        launch { dragY.animateTo(0f, tween(180, easing = EmphasizedAccelerate)) }
+                                    }
+                                    lifted = false
+                                }
+                            }
+                            var dragging = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || change.isConsumed) {
+                                    if (dragging) {
+                                        onReorderEnd(false)
+                                        settleDrag()
+                                    }
+                                    break
+                                }
+                                change.consume()
+                                if (!change.pressed) {
+                                    if (dragging) {
+                                        onReorderEnd(true)
+                                        haptics.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                                        settleDrag()
+                                    } else {
+                                        menu = true
+                                    }
+                                    break
+                                }
+                                val total = (dragCoordsRef[0]?.localToRoot(change.position) ?: change.position) - originRoot
+                                if (!dragging && total.getDistance() > viewConfiguration.touchSlop) {
+                                    dragging = true
+                                    lifted = true
+                                    onReorderStart(origin)
+                                }
+                                if (dragging) {
+                                    change.consume()
+                                    scope.launch {
+                                        dragX.snapTo(total.x)
+                                        dragY.snapTo(total.y)
+                                    }
+                                    onReorderMove(total)
+                                }
+                            }
                         }
                     },
             ) {
