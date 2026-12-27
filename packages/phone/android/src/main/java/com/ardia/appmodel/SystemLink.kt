@@ -18,6 +18,7 @@ sealed interface SystemLink {
 
     data object Downloads : SystemLink
 
+    data class Space(val id: String) : SystemLink
 
     val uri: String
         get() = when (this) {
@@ -28,6 +29,7 @@ sealed interface SystemLink {
             is Tab -> "$SCHEME://tab/$id"
             MacTabs -> "$SCHEME://mac-tabs"
             Downloads -> "$SCHEME://downloads"
+            is Space -> "$SCHEME://space/$id"
         }
 
     companion object {
@@ -42,6 +44,7 @@ sealed interface SystemLink {
                 "incognito" -> Incognito
                 "mac-tabs" -> MacTabs
                 "downloads" -> Downloads
+                "space" -> parsed.path?.trim('/')?.ifEmpty { null }?.let(::Space)
                 "open" -> parsed.getQueryParameter("url")?.takeIf(BrowserUrl::isWeb)?.let(::Open)
                 "tab" -> parsed.path?.trim('/')?.ifEmpty { null }?.let(::Tab)
                 else -> null

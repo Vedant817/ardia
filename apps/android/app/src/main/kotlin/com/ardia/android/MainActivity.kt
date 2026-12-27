@@ -267,6 +267,10 @@ class MainActivity : ComponentActivity() {
                 ready.setIncognito(false)
                 ready.openLibrary(LibrarySection.Downloads)
             }
+            is LinkAction.OpenSpace -> {
+                dismissCovers(ready)
+                ready.openSpace(action.id)
+            }
             LinkAction.None -> Unit
         }
     }

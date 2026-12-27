@@ -34,6 +34,7 @@ sealed interface LinkAction {
     data object Spaces : LinkAction
     data object SyncSettings : LinkAction
     data object Downloads : LinkAction
+    data class OpenSpace(val id: String) : LinkAction
     data object None : LinkAction
 }
 
@@ -108,6 +109,11 @@ object IncomingLinks {
             else -> LinkAction.SyncSettings
         }
         SystemLink.Downloads -> if (!state.incognitoShown || source.trusted) LinkAction.Downloads else LinkAction.None
+        is SystemLink.Space -> when {
+            !isCleanId(link.id) -> LinkAction.None
+            state.incognitoShown && !source.trusted -> LinkAction.None
+            else -> LinkAction.OpenSpace(link.id)
+        }
     }
 
     fun intentFor(context: Context, link: SystemLink, counted: Counted? = null): Intent =

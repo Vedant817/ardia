@@ -14,6 +14,8 @@ import com.ardia.android.media.holds
 import com.ardia.android.media.isSplit
 import com.ardia.android.media.mediaSettingsOf
 import com.ardia.android.reading.Reading
+import com.ardia.android.system.SpaceShortcutPlanner
+import com.ardia.android.system.SpaceShortcuts
 import com.ardia.android.system.SystemSearchIndexer
 import com.ardia.android.telemetry.Counted
 import com.ardia.android.telemetry.CountedOutcomes
@@ -138,6 +140,7 @@ class Browser(
 
     private val searchIndexer = SystemSearchIndexer(context, scope)
 
+    private val spaceShortcuts = SpaceShortcuts(context)
 
     init {
         blocking.attach(engine)
@@ -303,6 +306,11 @@ class Browser(
         scope.launch {
             var lastSignature: String? = null
             store.spaces.collect { spaces ->
+                val signature = SpaceShortcutPlanner.signature(spaces)
+                if (signature != lastSignature) {
+                    lastSignature = signature
+                    spaceShortcuts.publish(spaces)
+                }
             }
         }
         scope.launch { nowPlaying.shelf.collect { revalidateFloat() } }
@@ -548,6 +556,13 @@ class Browser(
     fun retryDownload(failed: DownloadRecord) {
         if (retries.tabFor(failed.id)?.let { engine.loadBehind(it, failed.sourceUrl) } == true) return
         openTab(failed.sourceUrl, TabOrigin.TYPED, isPrivate = false, select = false)?.let { retries.opened(it, failed.id) }
+    }
+
+    fun openSpace(id: String): Boolean {
+        if (!enterSpace(id)) return false
+        setIncognito(false)
+        showStart()
+        return true
     }
 
     fun openFromApp(url: String) {

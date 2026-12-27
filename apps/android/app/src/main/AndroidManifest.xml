@@ -217,6 +217,17 @@
             android:name=".browse.DownloadCancelReceiver"
             android:exported="false" />
         <service
+            android:name=".system.ArdiaControlsService"
+            android:exported="true"
+            android:permission="android.permission.BIND_CONTROLS">
+            <intent-filter>
+                <action android:name="android.service.controls.ControlsProviderService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.controls"
+                android:resource="@xml/app_controls" />
+        </service>
+        <service
             android:name=".sync.SyncJobService"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="false" />
