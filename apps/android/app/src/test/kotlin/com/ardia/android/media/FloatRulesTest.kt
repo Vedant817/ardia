@@ -1,0 +1,110 @@
+package com.ardia.android.media
+
+import com.ardia.android.browse.Surface
+import com.ardia.browser.PageMediaSessionItem
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FloatRulesTest {
+    private fun media(playing: Boolean = true, hasVideo: Boolean = true, isPrivate: Boolean = false) = PageMediaSessionItem(
+        pageId = "tab-1",
+        isPrivate = isPrivate,
+        playing = playing,
+        hasVideo = hasVideo,
+        title = "Video",
+        artist = "",
+        artworkUrl = null,
+        durationMs = 60_000,
+        positionMs = 0,
+        rate = 1f,
+        sampledAtWallMs = 1.0,
+        startedAtWallMs = 2.0,
+        canPrevious = false,
+        canNext = false,
+    )
+
+    @Test
+    fun pageIdOnlyExistsWhileBrowsing() {
+        assertTrue(FloatRules.pageId(Surface.Browsing, "a") == "a")
+        assertNull(FloatRules.pageId(Surface.Deck, "a"))
+        assertNull(FloatRules.pageId(Surface.Start, "a"))
+        assertNull(FloatRules.pageId(Surface.Browsing, null))
+    }
+
+    @Test
+    fun automaticVideoNeedsBothPreferencesAndVideo() {
+        assertTrue(FloatRules.allowsAutomaticVideo(media(), miniPlayer = true, automatic = true))
+        assertFalse(FloatRules.allowsAutomaticVideo(media(), miniPlayer = false, automatic = true))
+        assertFalse(FloatRules.allowsAutomaticVideo(media(), miniPlayer = true, automatic = false))
+        assertFalse(FloatRules.allowsAutomaticVideo(media(hasVideo = false), miniPlayer = true, automatic = true))
+        assertFalse(FloatRules.allowsAutomaticVideo(null, miniPlayer = true, automatic = true))
+    }
+
+    @Test
+    fun switchingAwayFromAPlayingVideoFloatsIt() {
+        assertTrue(
+            FloatRules.shouldFloat(
+                previousId = "tab-1", currentId = "tab-2", media = media(),
+                miniPlayer = true, automatic = true,
+                previousIsPrivate = false, viewingPrivate = false,
+                dismissed = false, admits = true,
+            ),
+        )
+    }
+
+    @Test
+    fun pausedAudioOnlyOrSameTabNeverFloats() {
+        fun floats(media: PageMediaSessionItem?, previousId: String? = "tab-1", currentId: String? = "tab-2") = FloatRules.shouldFloat(
+            previousId = previousId, currentId = currentId, media = media,
+            miniPlayer = true, automatic = true,
+            previousIsPrivate = false, viewingPrivate = false,
+            dismissed = false, admits = true,
+        )
+        assertFalse(floats(media(playing = false)))
+        assertFalse(floats(media(hasVideo = false)))
+        assertFalse(floats(null))
+        assertFalse(floats(media(), previousId = "tab-1", currentId = "tab-1"))
+        assertFalse(floats(media(), previousId = null))
+        assertFalse(floats(media(), currentId = null))
+    }
+
+    @Test
+    fun privateMismatchDismissedAndForeignSpacesNeverFloat() {
+        fun floats(previousIsPrivate: Boolean, viewingPrivate: Boolean, dismissed: Boolean, admits: Boolean) = FloatRules.shouldFloat(
+            previousId = "tab-1", currentId = "tab-2", media = media(isPrivate = previousIsPrivate),
+            miniPlayer = true, automatic = true,
+            previousIsPrivate = previousIsPrivate, viewingPrivate = viewingPrivate,
+            dismissed = dismissed, admits = admits,
+        )
+        assertFalse(floats(previousIsPrivate = true, viewingPrivate = false, dismissed = false, admits = true))
+        assertFalse(floats(previousIsPrivate = false, viewingPrivate = true, dismissed = false, admits = true))
+        assertTrue(floats(previousIsPrivate = true, viewingPrivate = true, dismissed = false, admits = true))
+        assertFalse(floats(previousIsPrivate = false, viewingPrivate = false, dismissed = true, admits = true))
+        assertFalse(floats(previousIsPrivate = false, viewingPrivate = false, dismissed = false, admits = false))
+    }
+
+    @Test
+    fun aPausedFloatStaysUntilItStopsBeingVideo() {
+        fun still(media: PageMediaSessionItem?, fullscreen: Boolean = false) = FloatRules.stillFloats(
+            floatingId = "tab-1", currentId = "tab-2", media = media,
+            miniPlayer = true, automatic = true,
+            floatingIsPrivate = false, viewingPrivate = false,
+            dismissed = false, admits = true, fullscreen = fullscreen,
+        )
+        assertTrue(still(media(playing = false)))
+        assertTrue(still(media(playing = true)))
+        assertFalse(still(null))
+        assertFalse(still(media(hasVideo = false)))
+        assertFalse(still(media(), fullscreen = true))
+        assertFalse(
+            FloatRules.stillFloats(
+                floatingId = "tab-1", currentId = "tab-1", media = media(),
+                miniPlayer = true, automatic = true,
+                floatingIsPrivate = false, viewingPrivate = false,
+                dismissed = false, admits = true, fullscreen = false,
+            ),
+        )
+    }
+}
