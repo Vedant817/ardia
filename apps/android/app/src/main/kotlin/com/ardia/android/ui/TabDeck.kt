@@ -356,7 +356,6 @@ fun TabDeck(
                     backEnabled = backEnabled,
                     transition = transition,
                     onOpenTab = onOpenTab,
-                    pictureRevision = pictureRevision,
                     incognito = incognito,
                     top = status + Bar.touchTarget + (TabGridGeometry.BELOW_HEADER - TabGridGeometry.TOP_FADE).dp,
                     groups = groups,
@@ -364,7 +363,7 @@ fun TabDeck(
                     onNewGroup = onNewGroup,
                 )
             } else {
-                DeckCards(browser, visit, tabs, all, geometry, selectedId, hiddenTabId, exiting, backEnabled, onOpenTab, pictureRevision, groups, groupNames, onNewGroup)
+                DeckCards(browser, visit, tabs, all, geometry, selectedId, hiddenTabId, exiting, backEnabled, onOpenTab, groups, groupNames, onNewGroup)
             }
         }
         Box(Modifier.graphicsLayer { alpha = chromeAlpha }) {
@@ -430,7 +429,6 @@ private fun DeckCards(
     exiting: Boolean,
     backEnabled: Boolean,
     onOpenTab: (Tab, DeckRect, Float, Float) -> Unit,
-    pictureRevision: Long,
     groups: List<TabGroup>,
     groupNames: Map<String, String>,
     onNewGroup: (Tab) -> Unit,
@@ -480,7 +478,6 @@ private fun DeckCards(
                     relative = { index - scroll.value },
                     isLast = index == count - 1,
                     z = index.toFloat(),
-                    pictureRevision = pictureRevision,
                     liftOffset = liftOffset,
                     exiting = exiting,
                     hidden = tab.id == hiddenTabId,
@@ -553,7 +550,6 @@ private fun TabGrid(
     backEnabled: Boolean,
     transition: DeckTransitionController,
     onOpenTab: (Tab, DeckRect, Float, Float) -> Unit,
-    pictureRevision: Long,
     incognito: Boolean,
     top: Dp,
     groups: List<TabGroup>,
@@ -659,7 +655,6 @@ private fun TabGrid(
                     exiting = exiting,
                     transition = transition,
                     onOpenTab = onOpenTab,
-                    pictureRevision = pictureRevision,
                     groupName = groupNames[tab.id],
                     groups = groups,
                     onNewGroup = onNewGroup,
@@ -717,7 +712,6 @@ private fun GridTile(
     exiting: Boolean,
     transition: DeckTransitionController,
     onOpenTab: (Tab, DeckRect, Float, Float) -> Unit,
-    pictureRevision: Long,
     groupName: String?,
     groups: List<TabGroup>,
     onNewGroup: (Tab) -> Unit,
@@ -747,7 +741,7 @@ private fun GridTile(
     val tileBoundsRef = remember(tab.id) { arrayOfNulls<DeckRect>(1) }
     val dragCoordsRef = remember(tab.id) { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     var picture by remember(tab.id) { mutableStateOf<ImageBitmap?>(browser.pictures.cached(tab.id)) }
-    LaunchedEffect(tab.snapshotFile, pictureRevision) {
+    LaunchedEffect(tab.snapshotFile) {
         picture = browser.pictures.load(tab.id, tab.snapshotFile) ?: picture
     }
     val title = tab.title.ifBlank { shownHost(tab.url).ifBlank { "Untitled Tab" } }
@@ -950,7 +944,6 @@ private fun DeckCard(
     relative: () -> Float,
     isLast: Boolean,
     z: Float,
-    pictureRevision: Long,
     liftOffset: Animatable<Float, *>,
     exiting: Boolean,
     hidden: Boolean,
@@ -969,7 +962,7 @@ private fun DeckCard(
     val visible = { relative().let { r -> min(g.visible(r, isLast), max(0f, g.width - g.leading(r) - edge)) } }
     val reduceMotion = LocalReduceMotion.current
     var picture by remember(tab.id) { mutableStateOf<ImageBitmap?>(browser.pictures.cached(tab.id)) }
-    LaunchedEffect(tab.snapshotFile, pictureRevision) {
+    LaunchedEffect(tab.snapshotFile) {
         picture = browser.pictures.load(tab.id, tab.snapshotFile) ?: picture
     }
     val lift = liftOf(10.dp)
