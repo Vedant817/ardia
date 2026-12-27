@@ -1,0 +1,289 @@
+package com.ardia.android.system
+
+import android.content.Context
+import android.util.Log
+import androidx.appsearch.app.AppSearchSchema
+import androidx.appsearch.app.AppSearchSession
+import androidx.appsearch.app.GenericDocument
+import androidx.appsearch.app.PutDocumentsRequest
+import androidx.appsearch.app.RemoveByDocumentIdRequest
+import androidx.appsearch.app.SearchSpec
+import androidx.appsearch.app.SetSchemaRequest
+import androidx.appsearch.localstorage.LocalStorage
+import com.ardia.android.ui.shownHost
+import com.ardia.browser.BrowserUrl
+import com.ardia.mobile.Bookmark
+import com.ardia.mobile.Tab
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.security.MessageDigest
+import java.util.concurrent.Executor
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+internal data class SystemIndexChange(val indexed: List<String>, val removed: List<String>, val resetsIndex: Boolean) {
+    val isEmpty: Boolean get() = indexed.isEmpty() && removed.isEmpty() && !resetsIndex
+}
+
+internal object SystemIndexDiff {
+    const val LIMIT = 1000
+
+    fun change(previous: Map<String, String>?, current: Map<String, String>): SystemIndexChange {
+        if (previous == null) return SystemIndexChange(current.keys.sorted(), emptyList(), resetsIndex = true)
+        val indexed = current.filter { (id, hash) -> previous[id] != hash }.keys.sorted()
+        val removed = previous.keys.filter { it !in current }.sorted()
+        return SystemIndexChange(indexed, removed, resetsIndex = false)
+    }
+
+    fun fingerprints(entries: List<Pair<String, List<String>>>): Map<String, String> {
+        val values = LinkedHashMap<String, String>()
+        for ((id, parts) in entries) {
+            if (values.size >= LIMIT) break
+            if (id !in values) values[id] = fingerprint(parts)
+        }
+        return values
+    }
+
+    fun fingerprint(parts: List<String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (part in parts) {
+            digest.update(part.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }.take(16)
+    }
+
+    fun encode(values: Map<String, String>): String =
+        values.entries.sortedBy { it.key }.joinToString(";") { "${it.key}=${it.value}" }
+
+    fun decode(text: String?): Map<String, String>? {
+        if (text.isNullOrEmpty()) return null
+        val values = text.split(";").mapNotNull { entry ->
+            val at = entry.indexOf('=')
+            if (at <= 0) null else entry.substring(0, at) to entry.substring(at + 1)
+        }.toMap()
+        return values.takeIf { it.size <= LIMIT }
+    }
+}
+
+private suspend fun <T> ListenableFuture<T>.awaitResult(): T = suspendCancellableCoroutine { continuation ->
+    addListener(
+        Runnable {
+            runCatching { get() }.fold(
+                onSuccess = { continuation.resume(it) },
+                onFailure = { continuation.resumeWithException(it) },
+            )
+        },
+        Executor { command -> command.run() },
+    )
+    continuation.invokeOnCancellation { cancel(false) }
+}
+
+class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    @Volatile private var session: AppSearchSession? = null
+    private var tabsJob: Job? = null
+    private var bookmarksJob: Job? = null
+    private val lock = Any()
+    private val sessionLock = Mutex()
+
+    fun scheduleTabs(tabs: List<Tab>) {
+        tabsJob?.cancel()
+        tabsJob = scope.launch {
+            delay(TABS_DEBOUNCE_MS)
+            reindexTabs(tabs)
+        }
+    }
+
+    fun scheduleBookmarks(bookmarks: List<Bookmark>) {
+        bookmarksJob?.cancel()
+        bookmarksJob = scope.launch {
+            delay(BOOKMARKS_DEBOUNCE_MS)
+            reindexBookmarks(bookmarks)
+        }
+    }
+
+    suspend fun forgetTabs() {
+        tabsJob?.cancel()
+        tabsJob = null
+        synchronized(lock) {
+            prefs.edit().remove(KEY_TABS).apply()
+        }
+        withTimeoutOrNull(FORGET_TIMEOUT_MS) {
+            runCatching {
+                searchSession()?.let { removeSchemaType(it, TAB_TYPE) }
+            }
+        }
+    }
+
+    suspend fun forgetAll() {
+        tabsJob?.cancel()
+        bookmarksJob?.cancel()
+        tabsJob = null
+        bookmarksJob = null
+        synchronized(lock) {
+            prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS).apply()
+        }
+        withTimeoutOrNull(FORGET_TIMEOUT_MS) {
+            runCatching {
+                searchSession()?.let { current ->
+                    removeSchemaType(current, TAB_TYPE)
+                    removeSchemaType(current, BOOKMARK_TYPE)
+                }
+            }
+        }
+    }
+
+    private suspend fun reindexTabs(tabs: List<Tab>) {
+        val indexable = tabs
+            .filter { !it.isPrivate && IncomingLinks.isCleanId(it.id) && BrowserUrl.isWeb(it.url) && IncomingLinks.fits(it.url) }
+            .distinctBy { it.id }
+            .sortedByDescending { it.lastActiveMs }
+            .take(SystemIndexDiff.LIMIT)
+        val fingerprints = SystemIndexDiff.fingerprints(indexable.map { it.id to listOf(displayTitle(it.title, it.url), it.url) })
+        applyChange(
+            schemaType = TAB_TYPE,
+            namespace = TAB_NAMESPACE,
+            key = KEY_TABS,
+            fingerprints = fingerprints,
+            document = { id ->
+                val tab = indexable.first { it.id == id }
+                document(TAB_NAMESPACE, TAB_TYPE, id, displayTitle(tab.title, tab.url), tab.url)
+            },
+        )
+    }
+
+    private suspend fun reindexBookmarks(bookmarks: List<Bookmark>) {
+        val indexable = bookmarks
+            .mapNotNull { bookmark ->
+                val url = bookmark.url ?: return@mapNotNull null
+                if (IncomingLinks.isCleanId(bookmark.id) && BrowserUrl.isWeb(url) && IncomingLinks.fits(url)) bookmark else null
+            }
+            .distinctBy { it.id }
+            .take(SystemIndexDiff.LIMIT)
+        val fingerprints = SystemIndexDiff.fingerprints(indexable.map { it.id to listOf(it.title, it.url.orEmpty()) })
+        applyChange(
+            schemaType = BOOKMARK_TYPE,
+            namespace = BOOKMARK_NAMESPACE,
+            key = KEY_BOOKMARKS,
+            fingerprints = fingerprints,
+            document = { id ->
+                val bookmark = indexable.first { it.id == id }
+                document(BOOKMARK_NAMESPACE, BOOKMARK_TYPE, id, bookmark.title, bookmark.url.orEmpty())
+            },
+        )
+    }
+
+    private suspend fun applyChange(
+        schemaType: String,
+        namespace: String,
+        key: String,
+        fingerprints: Map<String, String>,
+        document: (String) -> GenericDocument,
+    ) {
+        val previous = synchronized(lock) { SystemIndexDiff.decode(prefs.getString(key, null)) }
+        val change = SystemIndexDiff.change(previous, fingerprints)
+        if (change.isEmpty) return
+        val current = searchSession() ?: return
+        try {
+            if (change.resetsIndex) {
+                removeSchemaType(current, schemaType)
+                synchronized(lock) { prefs.edit().remove(key).apply() }
+            }
+            if (change.indexed.isNotEmpty()) {
+                current.putAsync(PutDocumentsRequest.Builder().addGenericDocuments(change.indexed.map(document)).build()).awaitResult()
+            }
+            if (change.removed.isNotEmpty()) {
+                current.removeAsync(RemoveByDocumentIdRequest.Builder(namespace).addIds(change.removed).build()).awaitResult()
+            }
+            synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(fingerprints)).apply() }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(TAG, "index update failed: ${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun document(namespace: String, schemaType: String, id: String, title: String, url: String): GenericDocument {
+        val builder = GenericDocument.Builder<GenericDocument.Builder<*>>(namespace, schemaType, id)
+        return builder
+            .setCreationTimestampMillis(System.currentTimeMillis())
+            .setScore(1)
+            .setPropertyString("title", title.take(MAX_TITLE))
+            .setPropertyString("url", url.take(MAX_URL))
+            .setPropertyString("host", shownHost(url))
+            .build()
+    }
+
+    private fun displayTitle(title: String, url: String): String =
+        title.trim().ifBlank { shownHost(url) }.ifBlank { url }
+
+    private suspend fun searchSession(): AppSearchSession? {
+        session?.let { return it }
+        return sessionLock.withLock {
+            session?.let { return@withLock it }
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+                        val created = LocalStorage.createSearchSessionAsync(
+                            LocalStorage.SearchContext.Builder(appContext, DATABASE).build(),
+                        ).awaitResult()
+                        created.setSchemaAsync(schemaRequest()).awaitResult()
+                        session = created
+                        created
+                    }
+                }.getOrNull()
+            }
+        }
+    }
+
+    private fun schemaRequest(): SetSchemaRequest = SetSchemaRequest.Builder()
+        .addSchemas(schemaOf(TAB_TYPE), schemaOf(BOOKMARK_TYPE))
+        .build()
+
+    private suspend fun removeSchemaType(current: AppSearchSession, schemaType: String) {
+        current.removeAsync(schemaType, SearchSpec.Builder().addFilterSchemas(schemaType).build()).awaitResult()
+    }
+
+    private fun schemaOf(type: String): AppSearchSchema = AppSearchSchema.Builder(type)
+        .addProperty(propertyOf("title"))
+        .addProperty(propertyOf("url"))
+        .addProperty(propertyOf("host"))
+        .build()
+
+    private fun propertyOf(name: String): AppSearchSchema.PropertyConfig =
+        AppSearchSchema.StringPropertyConfig.Builder(name)
+            .setCardinality(AppSearchSchema.PropertyConfig.CARDINALITY_OPTIONAL)
+            .setIndexingType(AppSearchSchema.StringPropertyConfig.INDEXING_TYPE_PREFIXES)
+            .setTokenizerType(AppSearchSchema.StringPropertyConfig.TOKENIZER_TYPE_PLAIN)
+            .build()
+
+    companion object {
+        private const val TAG = "AppSearchIndex"
+        private const val PREFS = "ardia_system_index"
+        private const val DATABASE = "ardia"
+        private const val KEY_TABS = "system.spotlight.tabs"
+        private const val KEY_BOOKMARKS = "system.spotlight.bookmarks"
+        private const val TAB_TYPE = "Tab"
+        private const val BOOKMARK_TYPE = "Bookmark"
+        private const val TAB_NAMESPACE = "ardia.tab"
+        private const val BOOKMARK_NAMESPACE = "ardia.bookmark"
+        private const val TABS_DEBOUNCE_MS = 1_500L
+        private const val BOOKMARKS_DEBOUNCE_MS = 2_000L
+        private const val SESSION_TIMEOUT_MS = 5_000L
+        private const val FORGET_TIMEOUT_MS = 5_000L
+        private const val MAX_TITLE = 500
+        private const val MAX_URL = 2_048
+    }
+}

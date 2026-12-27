@@ -12,6 +12,7 @@ import com.ardia.android.media.carryEngineMediaSettings
 import com.ardia.android.media.isSplit
 import com.ardia.android.media.mediaSettingsOf
 import com.ardia.android.reading.Reading
+import com.ardia.android.system.SystemSearchIndexer
 import com.ardia.android.telemetry.Counted
 import com.ardia.android.telemetry.CountedOutcomes
 import com.ardia.android.telemetry.NativeTelemetry
@@ -128,6 +129,9 @@ class Browser(
     val externalLinks = externalFlow.asSharedFlow()
 
     val reading: Reading = Reading.live(context, engine, scope) { url, isPrivate -> openTab(url, TabOrigin.LINK, isPrivate) }
+
+    private val searchIndexer = SystemSearchIndexer(context, scope)
+
 
     init {
         blocking.attach(engine)
@@ -270,6 +274,10 @@ class Browser(
         scope.launch { store.settingValues.map(::mediaSettingsOf).distinctUntilChanged().collect(::setMediaSettings) }
         scope.launch {
             combine(store.snapshot, surfaceState) { snapshot, surface -> snapshot to surface }.collect { (snapshot, surface) ->
+                searchIndexer.scheduleTabs(snapshot.open + snapshot.privates)
+                scope.launch {
+                    runCatching { store.bookmarks.search("", 1000u, null) }.getOrNull()?.let { searchIndexer.scheduleBookmarks(it) }
+                }
                 val peek = peekState.value ?: return@collect
                 val ids = buildSet { snapshot.open.forEach { add(it.id) }; snapshot.privates.forEach { add(it.id) } }
                 if (!LinkPeek.keepsOpen(peek.sourceTabId, snapshot.selectedId, ids, surface == Surface.Browsing)) endPeek(lingers = false)
@@ -833,6 +841,7 @@ class Browser(
         libraryState.value = null
         settingsState.value = false
         archiveState.value = false
+        searchIndexer.forgetTabs()
         val picturesGone = pictures.clear()
         val dataGone = clearBrowsingData(null, history = true, cookies = true, cache = true, stillWanted)
         return tabsGone && picturesGone && dataGone
