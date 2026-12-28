@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -18,7 +17,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.contentDescription
@@ -28,6 +26,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.ardia.android.browse.Browser
 import com.ardia.browser.Page
 import com.ardia.design.ArdiaSymbols
+import com.ardia.design.Corners
 import com.ardia.phone.PageFrame
 
 @Composable
@@ -48,13 +47,13 @@ private fun FloatingVideoCard(browser: Browser, page: Page) {
     val configuration = LocalConfiguration.current
     val width = minOf(256.dp, (configuration.screenWidthDp - 16).dp)
     val height = width * 9f / 16f
-    val shape = RoundedCornerShape(12.dp)
+    val shape = Corners.tile
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     Box(
         Modifier
             .padding(start = 8.dp, top = topInset + 8.dp)
             .size(width, height)
-            .shadow(8.dp, shape)
+            .lifted(8.dp, shape)
             .clip(shape)
             .background(Color.Black),
     ) {
