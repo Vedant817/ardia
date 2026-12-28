@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.util.LruCache
 import android.view.View
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.ardia.browser.ImageTrim
 import com.ardia.browser.Page
@@ -24,7 +25,8 @@ import java.util.concurrent.atomic.AtomicLong
 class TabPictures(context: Context) {
     private val shelf = PictureShelf(File(context.filesDir, "pictures").apply { mkdirs() })
     private val memory = object : LruCache<String, ImageBitmap>(MEMORY_BYTES) {
-        override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * BYTES_PER_PIXEL
+        override fun sizeOf(key: String, value: ImageBitmap) =
+            pictureBytes(value.width, value.height, value.asAndroidBitmap().config)
     }
     private val images = ImageTrim(memory::evictAll)
     internal val imageGeneration: Long get() = images.generation
@@ -132,6 +134,11 @@ class TabPictures(context: Context) {
         private const val DECK_PICTURES = 12
         private const val PIXELS_PER_PICTURE = MEMORY_BYTES / BYTES_PER_PIXEL / DECK_PICTURES
         private const val QUALITY = 80
+
+        internal fun pictureBytes(width: Int, height: Int, config: Bitmap.Config?): Int {
+            val bytesPerPixel = if (config == Bitmap.Config.RGB_565) 2 else BYTES_PER_PIXEL
+            return width * height * bytesPerPixel
+        }
 
         @Suppress("DEPRECATION")
         internal fun isShortOfMemory(level: Int) =
