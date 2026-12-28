@@ -448,6 +448,9 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            it.jvmArgs("-Djava.security.manager=allow")
+        }
     }
 }
 

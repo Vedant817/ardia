@@ -91,7 +91,7 @@ private suspend fun <T> ListenableFuture<T>.awaitResult(): T = suspendCancellabl
 
 class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val prefs by lazy { appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
     @Volatile private var session: AppSearchSession? = null
     private var tabsJob: Job? = null
     private var bookmarksJob: Job? = null
@@ -117,8 +117,10 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     suspend fun forgetTabs() {
         tabsJob?.cancel()
         tabsJob = null
-        synchronized(lock) {
-            prefs.edit().remove(KEY_TABS).apply()
+        withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                prefs.edit().remove(KEY_TABS).apply()
+            }
         }
         withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
@@ -132,8 +134,10 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         bookmarksJob?.cancel()
         tabsJob = null
         bookmarksJob = null
-        synchronized(lock) {
-            prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS).apply()
+        withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS).apply()
+            }
         }
         withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
@@ -192,7 +196,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         fingerprints: Map<String, String>,
         document: (String) -> GenericDocument,
     ) {
-        val previous = synchronized(lock) { SystemIndexDiff.decode(prefs.getString(key, null)) }
+        val previous = withContext(Dispatchers.IO) { synchronized(lock) { SystemIndexDiff.decode(prefs.getString(key, null)) } }
         val change = SystemIndexDiff.change(previous, fingerprints)
         if (change.isEmpty) return
         val current = searchSession() ?: return
