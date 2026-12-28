@@ -6,6 +6,9 @@ import com.ardia.browser.PageMediaSessionItem
 object FloatRules {
     fun pageId(surface: Surface, selectedId: String?): String? = if (surface == Surface.Browsing) selectedId else null
 
+    fun departure(previousBrowsing: String?, current: String?): String? =
+        if (current != null && previousBrowsing != null && previousBrowsing != current) previousBrowsing else null
+
     fun allowsAutomaticVideo(media: PageMediaSessionItem?, miniPlayer: Boolean, automatic: Boolean): Boolean =
         miniPlayer && automatic && media?.hasVideo == true
 

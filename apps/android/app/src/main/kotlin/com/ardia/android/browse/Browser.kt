@@ -293,13 +293,13 @@ class Browser(
             }
         }
         scope.launch {
-            var previous: String? = null
+            var previousBrowsing: String? = null
             combine(selectedTab.map { it?.id }, surfaceState) { id, surface -> FloatRules.pageId(surface, id) }
                 .distinctUntilChanged()
                 .collect { current ->
-                    val before = previous
-                    previous = current
-                    if (before != null && before != current) maybeFloat(before, current)
+                    val departed = FloatRules.departure(previousBrowsing, current)
+                    if (current != null) previousBrowsing = current
+                    if (departed != null) maybeFloat(departed, current)
                     revalidateFloat()
                 }
         }

@@ -2,6 +2,7 @@ package com.ardia.android.media
 
 import com.ardia.android.browse.Surface
 import com.ardia.browser.PageMediaSessionItem
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -31,6 +32,15 @@ class FloatRulesTest {
         assertNull(FloatRules.pageId(Surface.Deck, "a"))
         assertNull(FloatRules.pageId(Surface.Start, "a"))
         assertNull(FloatRules.pageId(Surface.Browsing, null))
+    }
+
+    @Test
+    fun leavingThroughTheDeckStillCountsAsSwitchingAway() {
+        assertEquals("tab-1", FloatRules.departure("tab-1", "tab-2"))
+        assertNull(FloatRules.departure("tab-1", null))
+        assertNull(FloatRules.departure("tab-1", "tab-1"))
+        assertNull(FloatRules.departure(null, "tab-2"))
+        assertNull(FloatRules.departure(null, null))
     }
 
     @Test
