@@ -57,10 +57,9 @@ val buildArdiaCore = tasks.register<Exec>("buildArdiaCore") {
     description = "Builds libardia_mobile.so and the Kotlin bindings from crates/ardia-mobile."
     workingDir = repoRoot
     commandLine(
-        listOf(bashCommand, coreScriptPath, "--abi", coreAbis.joinToString(",")) +
+        listOf(bashCommand, coreScriptPath, "--abi", coreAbis.joinToString(","), "--ndk", ndkDirectory.get().asFile.path.replace(File.separatorChar, '/')) +
             if (corePrebuilt) listOf("--check") else emptyList(),
     )
-    argumentProviders.add(CommandLineArgumentProvider { listOf("--ndk", ndkDirectory.get().asFile.path.replace(File.separatorChar, '/')) })
 }
 
 val buildArdiaHostCore = tasks.register<Exec>("buildArdiaHostCore") {
