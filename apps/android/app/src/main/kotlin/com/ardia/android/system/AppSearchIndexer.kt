@@ -20,6 +20,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -98,6 +99,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     private var bookmarksJob: Job? = null
     private val lock = Any()
     private val sessionLock = Mutex()
+    private val mutationLock = Mutex()
 
     fun scheduleTabs(tabs: List<Tab>) {
         tabsJob?.cancel()
@@ -115,39 +117,49 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    suspend fun forgetTabs() {
+    suspend fun forgetTabs(): Boolean {
         tabsJob?.cancel()
         tabsJob = null
-        withContext(Dispatchers.IO) {
-            synchronized(lock) {
-                prefs.edit().remove(KEY_TABS).apply()
-            }
-        }
-        withTimeoutOrNull(FORGET_TIMEOUT_MS) {
+        val deleted = withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
-                searchSession()?.let { removeSchemaType(it, TAB_TYPE) }
+                val current = searchSession() ?: return@runCatching false
+                mutationLock.withLock { removeSchemaType(current, TAB_TYPE) }
+                true
+            }.getOrDefault(false)
+        } ?: false
+        if (deleted) {
+            withContext(Dispatchers.IO) {
+                synchronized(lock) {
+                    prefs.edit().remove(KEY_TABS).apply()
+                }
             }
         }
+        return deleted
     }
 
-    suspend fun forgetAll() {
+    suspend fun forgetAll(): Boolean {
         tabsJob?.cancel()
         bookmarksJob?.cancel()
         tabsJob = null
         bookmarksJob = null
-        withContext(Dispatchers.IO) {
-            synchronized(lock) {
-                prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS).apply()
-            }
-        }
-        withTimeoutOrNull(FORGET_TIMEOUT_MS) {
+        val deleted = withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
-                searchSession()?.let { current ->
+                val current = searchSession() ?: return@runCatching false
+                mutationLock.withLock {
                     removeSchemaType(current, TAB_TYPE)
                     removeSchemaType(current, BOOKMARK_TYPE)
                 }
+                true
+            }.getOrDefault(false)
+        } ?: false
+        if (deleted) {
+            withContext(Dispatchers.IO) {
+                synchronized(lock) {
+                    prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS).apply()
+                }
             }
         }
+        return deleted
     }
 
     private suspend fun reindexTabs(tabs: List<Tab>) {
@@ -200,27 +212,32 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         fingerprints: Map<String, String>,
         document: (String) -> GenericDocument,
     ) {
-        val backend = backendName()
-        val previous = withContext(Dispatchers.IO) {
-            synchronized(lock) {
-                if (prefs.getString(BACKEND_KEY, null) != backend) null else SystemIndexDiff.decode(prefs.getString(key, null))
-            }
-        }
-        val change = SystemIndexDiff.change(previous, fingerprints)
-        if (change.isEmpty) return
         val current = searchSession() ?: return
         try {
-            if (change.resetsIndex) {
-                removeSchemaType(current, schemaType)
-                synchronized(lock) { prefs.edit().remove(key).apply() }
+            mutationLock.withLock {
+                withContext(NonCancellable) {
+                    val backend = backendName()
+                    val previous = withContext(Dispatchers.IO) {
+                        synchronized(lock) {
+                            if (prefs.getString(BACKEND_KEY, null) != backend) null else SystemIndexDiff.decode(prefs.getString(key, null))
+                        }
+                    }
+                    val change = SystemIndexDiff.change(previous, fingerprints)
+                    if (!change.isEmpty) {
+                        if (change.resetsIndex) {
+                            removeSchemaType(current, schemaType)
+                            synchronized(lock) { prefs.edit().remove(key).apply() }
+                        }
+                        if (change.indexed.isNotEmpty()) {
+                            current.putAsync(PutDocumentsRequest.Builder().addGenericDocuments(change.indexed.map(document)).build()).awaitResult()
+                        }
+                        if (change.removed.isNotEmpty()) {
+                            current.removeAsync(RemoveByDocumentIdRequest.Builder(namespace).addIds(change.removed).build()).awaitResult()
+                        }
+                        synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(fingerprints)).putString(BACKEND_KEY, backend).apply() }
+                    }
+                }
             }
-            if (change.indexed.isNotEmpty()) {
-                current.putAsync(PutDocumentsRequest.Builder().addGenericDocuments(change.indexed.map(document)).build()).awaitResult()
-            }
-            if (change.removed.isNotEmpty()) {
-                current.removeAsync(RemoveByDocumentIdRequest.Builder(namespace).addIds(change.removed).build()).awaitResult()
-            }
-            synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(fingerprints)).putString(BACKEND_KEY, backend).apply() }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
