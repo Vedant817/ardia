@@ -60,6 +60,13 @@ class SystemSearchIndexTest {
     }
 
     @Test
+    fun forgetClearsEveryPreviouslyUsedBackend() {
+        val source = java.io.File("src/main/kotlin/com/ardia/android/system/AppSearchIndexer.kt").readText().replace("\r\n", "\n")
+        assertTrue("deleteFromEveryBackend(listOf(KEY_TABS), listOf(TAB_TYPE))" in source)
+        assertTrue("createSessionFor(backend, rememberBackend = false)" in source)
+    }
+
+    @Test
     fun backendIsTrackedPerSchema() {
         val source = java.io.File("src/main/kotlin/com/ardia/android/system/AppSearchIndexer.kt").readText().replace("\r\n", "\n")
         assertTrue("backendKeyFor(key)" in source)

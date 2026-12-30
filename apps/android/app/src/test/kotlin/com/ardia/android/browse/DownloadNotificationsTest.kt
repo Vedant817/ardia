@@ -7,6 +7,16 @@ import org.junit.Test
 
 class DownloadNotificationsTest {
     @Test
+    fun staleLaunchCancelActionsAreRejected() {
+        assertFalse(DownloadNotifications.acceptsLaunch(null))
+        assertFalse(DownloadNotifications.acceptsLaunch("previous-launch"))
+        val source = java.io.File("src/main/kotlin/com/ardia/android/browse/DownloadNotifications.kt").readText().replace("\r\n", "\n")
+        assertTrue("LAUNCH_TOKEN" in source)
+        assertTrue("launchToken.hashCode()" in source)
+        assertTrue("acceptsLaunch(intent.getStringExtra(LAUNCH_TOKEN))" in source)
+    }
+
+    @Test
     fun gatePostsTheFirstProgressForEveryDownload() {
         val gate = DownloadNotificationGate { 1_000L }
         assertTrue(gate.shouldPost(1, 0, 100))

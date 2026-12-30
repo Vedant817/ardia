@@ -61,6 +61,15 @@ class FloatRulesTest {
     }
 
     @Test
+    fun openingDownloadsCancelsTheSearchBeforeLeavingIncognito() {
+        val main = java.io.File("src/main/kotlin/com/ardia/android/MainActivity.kt").readText().replace("\r\n", "\n")
+        val branch = main.substringAfter("LinkAction.Downloads ->").substringBefore("LinkAction.OpenSpace")
+        val cancel = branch.indexOf("cancelSearch()")
+        val incognito = branch.indexOf("setIncognito(false)")
+        assertTrue(cancel >= 0 && incognito > cancel)
+    }
+
+    @Test
     fun floatRevalidationComparesAgainstTheDisplayedPage() {
         val browser = java.io.File("src/main/kotlin/com/ardia/android/browse/Browser.kt").readText().replace("\r\n", "\n")
         val revalidate = browser.substringAfter("private fun revalidateFloat()").substringBefore("\n    }")
