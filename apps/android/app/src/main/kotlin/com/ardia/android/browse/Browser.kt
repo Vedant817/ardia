@@ -312,9 +312,8 @@ class Browser(
             var lastSignature: String? = null
             store.spaces.collect { spaces ->
                 val signature = SpaceShortcutPlanner.signature(spaces)
-                if (signature != lastSignature) {
+                if (signature != lastSignature && spaceShortcuts.publish(spaces)) {
                     lastSignature = signature
-                    spaceShortcuts.publish(spaces)
                 }
             }
         }
@@ -600,7 +599,8 @@ class Browser(
         val spaces = store.spaces.value
         if (spaces.none { it.id == id }) return false
         val fallback = spaces.firstOrNull { it.isDefault } ?: spaces.first()
-        runCatching { store.tabs.setSpaces(TabSpaces(current = id, defaultId = fallback.id, known = spaces.map { it.id })) }
+        val saved = runCatching { store.tabs.setSpaces(TabSpaces(current = id, defaultId = fallback.id, known = spaces.map { it.id })) }.isSuccess
+        if (!saved) return false
         store.refreshTabs()
         return true
     }

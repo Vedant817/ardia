@@ -2,6 +2,7 @@ package com.ardia.android.system
 
 import android.app.PendingIntent
 import android.content.Context
+import android.os.Build
 import android.service.controls.Control
 import android.service.controls.ControlsProviderService
 import android.service.controls.templates.StatelessTemplate
@@ -50,7 +51,8 @@ class ArdiaControlsService : ControlsProviderService() {
 
     override fun performControlAction(controlId: String, action: ControlAction, response: Consumer<Int>) {
         val control = ArdiaControls.controls(this).firstOrNull { it.controlId == controlId }
-        val sent = runCatching { control?.appIntent?.send() }.isSuccess && control != null
+        val blocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        val sent = !blocked && control != null && runCatching { control.appIntent?.send() }.isSuccess
         response.accept(if (sent) ControlAction.RESPONSE_OK else ControlAction.RESPONSE_FAIL)
     }
 }
@@ -73,17 +75,51 @@ private class EmissionSubscription(
     private var index = 0
     private var cancelled = false
     private var finished = false
+    private var emitting = false
+    private var pendingDemand = 0L
 
     override fun request(count: Long) {
-        if (cancelled || finished || count <= 0) return
-        var remaining = count
-        while (remaining > 0 && index < controls.size && !cancelled) {
-            subscriber.onNext(controls[index])
-            index++
-            remaining--
+        synchronized(this) {
+            if (cancelled || finished || count <= 0) return
+            if (emitting) {
+                pendingDemand = if (pendingDemand > Long.MAX_VALUE - count) Long.MAX_VALUE else pendingDemand + count
+                return
+            }
+            emitting = true
         }
-        if (!cancelled && index >= controls.size) {
-            finished = true
+        var remaining = count
+        try {
+            while (true) {
+                val next = synchronized(this) {
+                    if (!cancelled && remaining > 0 && index < controls.size) {
+                        val control = controls[index]
+                        index++
+                        remaining--
+                        control
+                    } else {
+                        null
+                    }
+                } ?: break
+                subscriber.onNext(next)
+                synchronized(this) {
+                    if (pendingDemand > 0) {
+                        remaining = if (remaining > Long.MAX_VALUE - pendingDemand) Long.MAX_VALUE else remaining + pendingDemand
+                        pendingDemand = 0
+                    }
+                }
+                if (synchronized(this) { cancelled }) break
+            }
+        } finally {
+            synchronized(this) { emitting = false }
+        }
+        val done = synchronized(this) {
+            !cancelled && index >= controls.size && !finished
+        }
+        if (done) {
+            synchronized(this) {
+                if (cancelled || finished) return
+                finished = true
+            }
             if (completeAfterEmit) subscriber.onComplete()
         }
     }

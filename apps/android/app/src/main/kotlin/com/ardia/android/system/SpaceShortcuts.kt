@@ -25,19 +25,17 @@ internal object SpaceShortcutPlanner {
     }
 
     fun signature(spaces: List<Space>): String =
-        spaces.joinToString(";") { "${it.id}|${it.name}|${it.icon.orEmpty()}|${it.color.orEmpty()}" }
+        spaces.joinToString(";") { "${it.id}|${it.name}|${it.icon.orEmpty()}|${it.color.orEmpty()}|${if (it.isDefault) 1 else 0}" }
 }
 
 class SpaceShortcuts(context: Context) {
     private val appContext = context.applicationContext
 
-    fun publish(spaces: List<Space>) {
-        runCatching {
-            val max = ShortcutManagerCompat.getMaxShortcutCountPerActivity(appContext)
-            val budget = (max - STATIC_SHORTCUT_COUNT).coerceIn(0, MAX_DYNAMIC_SHORTCUTS)
-            ShortcutManagerCompat.setDynamicShortcuts(appContext, SpaceShortcutPlanner.choose(spaces, budget).map(::shortcutOf))
-        }
-    }
+    fun publish(spaces: List<Space>): Boolean = runCatching {
+        val max = ShortcutManagerCompat.getMaxShortcutCountPerActivity(appContext)
+        val budget = (max - STATIC_SHORTCUT_COUNT).coerceIn(0, MAX_DYNAMIC_SHORTCUTS)
+        ShortcutManagerCompat.setDynamicShortcuts(appContext, SpaceShortcutPlanner.choose(spaces, budget).map(::shortcutOf))
+    }.getOrDefault(false)
 
     private fun shortcutOf(space: Space): ShortcutInfoCompat {
         val intent = IncomingLinks.intentFor(appContext, SystemLink.Space(space.id))
@@ -59,7 +57,7 @@ class SpaceShortcuts(context: Context) {
         val circle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = background }
         canvas.drawCircle(size / 2f, size / 2f, size / 2f, circle)
         val emoji = (space.icon?.let(::iconFace) as? IconFace.Emoji)?.text
-        val glyph = emoji ?: label.trim().take(1).uppercase().ifBlank { "S" }
+        val glyph = emoji ?: label.trim().let { if (it.isEmpty()) "S" else it.substring(0, it.offsetByCodePoints(0, 1)).uppercase() }
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.WHITE
             textAlign = Paint.Align.CENTER

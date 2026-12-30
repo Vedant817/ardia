@@ -60,6 +60,10 @@ class SpaceShortcutsTest {
             SpaceShortcutPlanner.signature(base) !=
                 SpaceShortcutPlanner.signature(listOf(space("b", name = "Alpha", icon = "rocket", color = "#FF0000"))),
         )
+        assertTrue(
+            SpaceShortcutPlanner.signature(base) !=
+                SpaceShortcutPlanner.signature(listOf(space("a", name = "Alpha", icon = "rocket", color = "#FF0000", isDefault = true))),
+        )
     }
 
     @Test
