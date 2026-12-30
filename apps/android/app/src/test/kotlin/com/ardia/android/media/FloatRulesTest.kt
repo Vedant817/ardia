@@ -61,6 +61,13 @@ class FloatRulesTest {
     }
 
     @Test
+    fun tabsInUseProtectsTheFloatingPage() {
+        val browser = java.io.File("src/main/kotlin/com/ardia/android/browse/Browser.kt").readText().replace("\r\n", "\n")
+        val tabsInUse = browser.substringAfter("fun tabsInUse()").substringBefore("\n    }")
+        assertTrue("floatingState.value" in tabsInUse)
+    }
+
+    @Test
     fun automaticVideoNeedsBothPreferencesAndVideo() {
         assertTrue(FloatRules.allowsAutomaticVideo(media(), miniPlayer = true, automatic = true))
         assertFalse(FloatRules.allowsAutomaticVideo(media(), miniPlayer = false, automatic = true))

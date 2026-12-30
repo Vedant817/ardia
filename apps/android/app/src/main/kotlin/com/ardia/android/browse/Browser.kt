@@ -336,7 +336,11 @@ class Browser(
         store.apply(TabAction.RunAutoArchive(interval, tabsInUse()))?.endedPageIds?.forEach(::forgetPage)
     }
 
-    fun tabsInUse(): List<String> = (nowPlaying.shelf.value.filterValues { it.playing }.keys + engine.inUse.ids).toList()
+    fun tabsInUse(): List<String> = buildSet {
+        addAll(nowPlaying.shelf.value.filterValues { it.playing }.keys)
+        addAll(engine.inUse.ids)
+        floatingState.value?.let { add(it) }
+    }.toList()
 
     fun archiveInterval(): AutoArchiveInterval = when (store.text(SettingKey.AUTO_ARCHIVE_INTERVAL)) {
         "oneHour" -> AutoArchiveInterval.ONE_HOUR
