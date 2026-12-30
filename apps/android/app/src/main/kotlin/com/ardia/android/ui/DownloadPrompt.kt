@@ -83,12 +83,12 @@ object DownloadWords {
 
 @Composable
 fun DownloadConfirmHost(browser: Browser) {
-    val pending by browser.downloads.pending.collectAsState()
-    val download = pending ?: return
     val context = LocalContext.current
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) browser.downloads.refreshNotifications()
     }
+    val pending by browser.downloads.pending.collectAsState()
+    val download = pending ?: return
     DownloadConfirmDialog(
         summary = DownloadWords.summary(download),
         onDownload = {
