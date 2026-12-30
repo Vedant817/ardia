@@ -147,13 +147,16 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                 mutationLock.withLock {
                     withContext(NonCancellable) {
                         val recorded = withContext(Dispatchers.IO) {
-                            synchronized(lock) { !prefs.getString(KEY_TABS, null).isNullOrEmpty() }
+                            synchronized(lock) {
+                                !prefs.getString(KEY_TABS, null).isNullOrEmpty() ||
+                                    !prefs.getString(backendKeyFor(KEY_TABS), null).isNullOrEmpty() ||
+                                    !prefs.getString(BACKEND_KEY, null).isNullOrEmpty()
+                            }
                         }
                         if (!recorded) {
                             true
                         } else {
-                            val current = searchSession() ?: return@withContext false
-                            removeSchemaType(current, TAB_TYPE)
+                            if (!deleteFromEveryBackend(listOf(KEY_TABS), listOf(TAB_TYPE))) return@withContext false
                             withContext(Dispatchers.IO) {
                                 synchronized(lock) {
                                     prefs.edit().remove(KEY_TABS).remove(backendKeyFor(KEY_TABS)).remove(BACKEND_KEY).apply()
@@ -178,15 +181,16 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                     withContext(NonCancellable) {
                         val recorded = withContext(Dispatchers.IO) {
                             synchronized(lock) {
-                                !prefs.getString(KEY_TABS, null).isNullOrEmpty() || !prefs.getString(KEY_BOOKMARKS, null).isNullOrEmpty()
+                                !prefs.getString(KEY_TABS, null).isNullOrEmpty() || !prefs.getString(KEY_BOOKMARKS, null).isNullOrEmpty() ||
+                                    !prefs.getString(backendKeyFor(KEY_TABS), null).isNullOrEmpty() ||
+                                    !prefs.getString(backendKeyFor(KEY_BOOKMARKS), null).isNullOrEmpty() ||
+                                    !prefs.getString(BACKEND_KEY, null).isNullOrEmpty()
                             }
                         }
                         if (!recorded) {
                             true
                         } else {
-                            val current = searchSession() ?: return@withContext false
-                            removeSchemaType(current, TAB_TYPE)
-                            removeSchemaType(current, BOOKMARK_TYPE)
+                            if (!deleteFromEveryBackend(listOf(KEY_TABS, KEY_BOOKMARKS), listOf(TAB_TYPE, BOOKMARK_TYPE))) return@withContext false
                             withContext(Dispatchers.IO) {
                                 synchronized(lock) {
                                     prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS)
@@ -246,29 +250,69 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     private fun backendName(): String =
         sessionBackend ?: if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) BACKEND_PLATFORM else BACKEND_LOCAL
 
-    private suspend fun createBackendSession(): AppSearchSession? {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-            val platform = withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+    private suspend fun createSessionFor(backend: String, rememberBackend: Boolean): AppSearchSession? {
+        val created = when (backend) {
+            BACKEND_PLATFORM -> {
+                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return null
+                withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+                    runCatching {
+                        PlatformStorage.createSearchSessionAsync(
+                            PlatformStorage.SearchContext.Builder(appContext, DATABASE).build(),
+                        ).awaitResult()
+                    }.getOrNull()
+                }
+            }
+            else -> withTimeoutOrNull(SESSION_TIMEOUT_MS) {
                 runCatching {
-                    PlatformStorage.createSearchSessionAsync(
-                        PlatformStorage.SearchContext.Builder(appContext, DATABASE).build(),
+                    LocalStorage.createSearchSessionAsync(
+                        LocalStorage.SearchContext.Builder(appContext, DATABASE).build(),
                     ).awaitResult()
                 }.getOrNull()
             }
-            if (platform != null) {
-                sessionBackend = BACKEND_PLATFORM
-                return platform
+        } ?: return null
+        val ready = withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+            runCatching {
+                created.setSchemaAsync(schemaRequest(displayedBySystem = backend == BACKEND_PLATFORM)).awaitResult()
+                created
+            }.getOrNull()
+        } ?: return null
+        if (rememberBackend) sessionBackend = backend
+        return ready
+    }
+
+    private suspend fun createBackendSession(): AppSearchSession? {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            createSessionFor(BACKEND_PLATFORM, rememberBackend = true)?.let { return it }
+        }
+        return createSessionFor(BACKEND_LOCAL, rememberBackend = true)
+    }
+
+    private suspend fun deleteFromEveryBackend(keys: List<String>, schemaTypes: List<String>): Boolean {
+        val backends = withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                buildSet {
+                    sessionBackend?.let { add(it) }
+                    for (key in keys) {
+                        prefs.getString(backendKeyFor(key), null)?.let { add(it) }
+                    }
+                    prefs.getString(BACKEND_KEY, null)?.let { add(it) }
+                }
             }
         }
-        val local = withTimeoutOrNull(SESSION_TIMEOUT_MS) {
-            runCatching {
-                LocalStorage.createSearchSessionAsync(
-                    LocalStorage.SearchContext.Builder(appContext, DATABASE).build(),
-                ).awaitResult()
-            }.getOrNull()
+        for (backend in backends.ifEmpty { setOf(backendName()) }) {
+            if (backend != BACKEND_PLATFORM && backend != BACKEND_LOCAL) return false
+            if (backend == BACKEND_PLATFORM && android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return false
+            val current = if (backend == sessionBackend) searchSession() else createSessionFor(backend, rememberBackend = false)
+            if (current == null) return false
+            try {
+                for (schemaType in schemaTypes) removeSchemaType(current, schemaType)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                return false
+            }
         }
-        if (local != null) sessionBackend = BACKEND_LOCAL
-        return local
+        return true
     }
 
     private suspend fun applyChange(
@@ -337,11 +381,8 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
             withContext(Dispatchers.IO) {
                 runCatching {
                     val created = createBackendSession() ?: return@runCatching null
-                    withTimeoutOrNull(SESSION_TIMEOUT_MS) {
-                        created.setSchemaAsync(schemaRequest(displayedBySystem = backendName() == BACKEND_PLATFORM)).awaitResult()
-                        session = created
-                        created
-                    }
+                    session = created
+                    created
                 }.getOrNull()
             }
         }

@@ -264,6 +264,7 @@ class MainActivity : ComponentActivity() {
             }
             LinkAction.Downloads -> {
                 dismissCovers(ready)
+                ready.cancelSearch()
                 ready.setIncognito(false)
                 ready.openLibrary(LibrarySection.Downloads)
             }

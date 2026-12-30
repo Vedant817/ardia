@@ -177,8 +177,11 @@ class DownloadNotifications internal constructor(
     }
 
     private fun cancelIntent(id: Long): PendingIntent {
-        val intent = Intent(context, DownloadCancelReceiver::class.java).putExtra(DownloadCancelReceiver.DOWNLOAD_ID, id)
-        return PendingIntent.getBroadcast(context, (id % Int.MAX_VALUE).toInt(), intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val intent = Intent(context, DownloadCancelReceiver::class.java)
+            .putExtra(DownloadCancelReceiver.DOWNLOAD_ID, id)
+            .putExtra(DownloadCancelReceiver.LAUNCH_TOKEN, launchToken)
+        val requestCode = (id % Int.MAX_VALUE).toInt() xor (launchToken.hashCode() and Int.MAX_VALUE)
+        return PendingIntent.getBroadcast(context, requestCode, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
     private fun build(id: Long, fileName: String, receivedBytes: Long, totalBytes: Long?, ongoing: Boolean): Notification {
@@ -216,11 +219,15 @@ class DownloadNotifications internal constructor(
         private const val CHANNEL = "downloads"
         private const val FIRST_NOTIFICATION_ID = 171_000
         private const val OPEN_REQUEST = 171_001
+        private val launchToken: String = java.util.UUID.randomUUID().toString()
+
+        internal fun acceptsLaunch(token: String?): Boolean = token != null && token == launchToken
     }
 }
 
 class DownloadCancelReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (!DownloadNotifications.acceptsLaunch(intent.getStringExtra(LAUNCH_TOKEN))) return
         val id = intent.getLongExtra(DOWNLOAD_ID, -1L)
         if (id < 0) return
         val app = context.applicationContext as? ArdiaRustApp ?: return
@@ -230,5 +237,6 @@ class DownloadCancelReceiver : BroadcastReceiver() {
 
     companion object {
         const val DOWNLOAD_ID = "com.ardia.android.DOWNLOAD_ID"
+        const val LAUNCH_TOKEN = "com.ardia.android.LAUNCH_TOKEN"
     }
 }
