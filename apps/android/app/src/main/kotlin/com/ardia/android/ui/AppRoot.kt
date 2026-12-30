@@ -368,6 +368,7 @@ private fun BrowserRoot(browser: Browser, chooseFiles: (PageRequest) -> Unit, on
                 }
             }
             MiniPlayerHost(browser, miniPlayer, surface)
+            FloatingVideoOverlay(browser, selected?.id)
             PeekLayer(browser, browsing)
             LeavesWithItsKeyboard(search?.let { OpenSearch(it, incognito) }) { open, leaving -> SearchSheet(browser, open, searchProgress, startVoiceSearch, leaving) }
             val tab = selected

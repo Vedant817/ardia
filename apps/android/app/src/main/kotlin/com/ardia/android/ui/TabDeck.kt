@@ -741,7 +741,8 @@ private fun GridTile(
     val tileBoundsRef = remember(tab.id) { arrayOfNulls<DeckRect>(1) }
     val dragCoordsRef = remember(tab.id) { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     var picture by remember(tab.id) { mutableStateOf<ImageBitmap?>(browser.pictures.cached(tab.id)) }
-    LaunchedEffect(tab.snapshotFile) {
+    val pictureRevision by browser.pictures.revisionOf(tab.id).collectAsState()
+    LaunchedEffect(tab.snapshotFile, pictureRevision) {
         picture = browser.pictures.load(tab.id, tab.snapshotFile) ?: picture
     }
     val title = tab.title.ifBlank { shownHost(tab.url).ifBlank { "Untitled Tab" } }
@@ -962,7 +963,8 @@ private fun DeckCard(
     val visible = { relative().let { r -> min(g.visible(r, isLast), max(0f, g.width - g.leading(r) - edge)) } }
     val reduceMotion = LocalReduceMotion.current
     var picture by remember(tab.id) { mutableStateOf<ImageBitmap?>(browser.pictures.cached(tab.id)) }
-    LaunchedEffect(tab.snapshotFile) {
+    val pictureRevision by browser.pictures.revisionOf(tab.id).collectAsState()
+    LaunchedEffect(tab.snapshotFile, pictureRevision) {
         picture = browser.pictures.load(tab.id, tab.snapshotFile) ?: picture
     }
     val lift = liftOf(10.dp)

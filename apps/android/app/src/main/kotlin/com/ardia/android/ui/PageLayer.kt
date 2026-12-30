@@ -354,7 +354,6 @@ fun PageLayer(browser: Browser, page: Page?) {
                 if (page != null) PinchPageHost(page, browser.reading, swipe, browser::showDeck)
             }
         }
-        FloatingVideoOverlay(browser, selected?.id)
     }
 }
 

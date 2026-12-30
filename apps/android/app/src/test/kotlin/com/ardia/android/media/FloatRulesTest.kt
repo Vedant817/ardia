@@ -1,6 +1,7 @@
 package com.ardia.android.media
 
 import com.ardia.android.browse.Surface
+import com.ardia.android.ui.FloatVideoScript
 import com.ardia.browser.PageMediaSessionItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,6 +42,22 @@ class FloatRulesTest {
         assertNull(FloatRules.departure("tab-1", "tab-1"))
         assertNull(FloatRules.departure(null, "tab-2"))
         assertNull(FloatRules.departure(null, null))
+    }
+
+    @Test
+    fun privateOwnersAreAdmittedWithoutTheSpaceFilter() {
+        assertTrue(FloatRules.admits(ownerIsPrivate = true, everySpace = false, spaceHeld = false))
+        assertTrue(FloatRules.admits(ownerIsPrivate = false, everySpace = true, spaceHeld = false))
+        assertTrue(FloatRules.admits(ownerIsPrivate = false, everySpace = false, spaceHeld = true))
+        assertFalse(FloatRules.admits(ownerIsPrivate = false, everySpace = false, spaceHeld = false))
+    }
+
+    @Test
+    fun floatScrollScriptFindsThePlayingVideo() {
+        val script = FloatVideoScript.scrollPlayingVideo
+        assertTrue("querySelectorAll('video')" in script)
+        assertTrue("scrollIntoView" in script)
+        assertTrue("block:'center'" in script)
     }
 
     @Test

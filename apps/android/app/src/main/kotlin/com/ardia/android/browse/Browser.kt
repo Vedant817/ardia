@@ -272,7 +272,7 @@ class Browser(
     fun start() {
         blocking.startPreparing()
         NativePictureInPicture.bind({ engine }, { hostActivity?.get() }, ::handlePictureInPictureEvent, ::handleVideoAssistantUsage)
-        engine.shownPage.visible = { setOfNotNull(shownPageState.value?.id, peekState.value?.id) }
+        engine.shownPage.visible = { setOfNotNull(shownPageState.value?.id, peekState.value?.id, floatingState.value) }
         engine.onPrivateBrowsingEnded = {
             blocking.endPrivateBrowsing()
             clearPrivateSession()
@@ -284,12 +284,14 @@ class Browser(
         scope.launch {
             combine(store.snapshot, surfaceState) { snapshot, surface -> snapshot to surface }.collect { (snapshot, surface) ->
                 searchIndexer.scheduleTabs(snapshot.open + snapshot.privates)
-                scope.launch {
-                    runCatching { store.bookmarks.search("", 1000u, null) }.getOrNull()?.let { searchIndexer.scheduleBookmarks(it) }
-                }
                 val peek = peekState.value ?: return@collect
                 val ids = buildSet { snapshot.open.forEach { add(it.id) }; snapshot.privates.forEach { add(it.id) } }
                 if (!LinkPeek.keepsOpen(peek.sourceTabId, snapshot.selectedId, ids, surface == Surface.Browsing)) endPeek(lingers = false)
+            }
+        }
+        scope.launch {
+            store.bookmarkRevision.collect {
+                runCatching { store.bookmarks.search("", 1000u, null) }.getOrNull()?.let { searchIndexer.scheduleBookmarks(it) }
             }
         }
         scope.launch {
@@ -560,6 +562,7 @@ class Browser(
 
     fun openSpace(id: String): Boolean {
         if (!enterSpace(id)) return false
+        cancelSearch()
         setIncognito(false)
         showStart()
         return true
@@ -948,9 +951,8 @@ class Browser(
 
     private fun floatAdmits(id: String): Boolean {
         val everySpace = (store.settingValues.value[SettingKey.MINI_PLAYER_EVERY_SPACE] as? SettingValue.Bool)?.v1 ?: false
-        if (everySpace) return true
         val owner = tab(id) ?: return false
-        return store.snapshot.value.spaces.holds(owner.spaceId)
+        return FloatRules.admits(owner.isPrivate, everySpace, store.snapshot.value.spaces.holds(owner.spaceId))
     }
 
     private fun floatDismissed(id: String, media: com.ardia.browser.PageMediaSessionItem?): Boolean =

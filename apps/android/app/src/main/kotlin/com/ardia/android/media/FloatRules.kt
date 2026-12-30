@@ -12,6 +12,9 @@ object FloatRules {
     fun allowsAutomaticVideo(media: PageMediaSessionItem?, miniPlayer: Boolean, automatic: Boolean): Boolean =
         miniPlayer && automatic && media?.hasVideo == true
 
+    fun admits(ownerIsPrivate: Boolean, everySpace: Boolean, spaceHeld: Boolean): Boolean =
+        ownerIsPrivate || everySpace || spaceHeld
+
     fun shouldFloat(
         previousId: String?,
         currentId: String?,

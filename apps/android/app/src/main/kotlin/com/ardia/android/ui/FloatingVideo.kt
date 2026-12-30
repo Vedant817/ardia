@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -29,6 +30,11 @@ import com.ardia.design.ArdiaSymbols
 import com.ardia.design.Corners
 import com.ardia.phone.PageFrame
 
+internal object FloatVideoScript {
+    const val scrollPlayingVideo =
+        "(()=>{const v=[...document.querySelectorAll('video')].find(v=>!v.paused&&!v.ended)||document.querySelector('video');if(!v)return 'none';v.scrollIntoView({block:'center'});return 'ok';})()"
+}
+
 @Composable
 fun FloatingVideoOverlay(browser: Browser, selectedId: String?) {
     val floatingId by browser.floatingPageId.collectAsState()
@@ -42,6 +48,9 @@ fun FloatingVideoOverlay(browser: Browser, selectedId: String?) {
 @Composable
 private fun FloatingVideoCard(browser: Browser, page: Page) {
     val view by page.view.collectAsState()
+    LaunchedEffect(page.id, view) {
+        if (view != null) page.evaluate(FloatVideoScript.scrollPlayingVideo)
+    }
     val media by browser.nowPlaying.shelf.collectAsState()
     val item = media[page.id]
     val configuration = LocalConfiguration.current
