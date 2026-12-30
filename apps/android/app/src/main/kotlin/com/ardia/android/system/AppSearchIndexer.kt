@@ -145,25 +145,23 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         return withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
                 mutationLock.withLock {
-                    withContext(NonCancellable) {
-                        val recorded = withContext(Dispatchers.IO) {
+                    val recorded = withContext(Dispatchers.IO) {
+                        synchronized(lock) {
+                            !prefs.getString(KEY_TABS, null).isNullOrEmpty() ||
+                                !prefs.getString(backendKeyFor(KEY_TABS), null).isNullOrEmpty() ||
+                                !prefs.getString(BACKEND_KEY, null).isNullOrEmpty()
+                        }
+                    }
+                    if (!recorded) {
+                        true
+                    } else {
+                        if (!deleteFromEveryBackend(listOf(KEY_TABS), listOf(TAB_TYPE))) return@withLock false
+                        withContext(Dispatchers.IO) {
                             synchronized(lock) {
-                                !prefs.getString(KEY_TABS, null).isNullOrEmpty() ||
-                                    !prefs.getString(backendKeyFor(KEY_TABS), null).isNullOrEmpty() ||
-                                    !prefs.getString(BACKEND_KEY, null).isNullOrEmpty()
+                                prefs.edit().remove(KEY_TABS).remove(backendKeyFor(KEY_TABS)).remove(BACKEND_KEY).apply()
                             }
                         }
-                        if (!recorded) {
-                            true
-                        } else {
-                            if (!deleteFromEveryBackend(listOf(KEY_TABS), listOf(TAB_TYPE))) return@withContext false
-                            withContext(Dispatchers.IO) {
-                                synchronized(lock) {
-                                    prefs.edit().remove(KEY_TABS).remove(backendKeyFor(KEY_TABS)).remove(BACKEND_KEY).apply()
-                                }
-                            }
-                            true
-                        }
+                        true
                     }
                 }
             }.getOrDefault(false)
@@ -178,27 +176,25 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         return withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
                 mutationLock.withLock {
-                    withContext(NonCancellable) {
-                        val recorded = withContext(Dispatchers.IO) {
+                    val recorded = withContext(Dispatchers.IO) {
+                        synchronized(lock) {
+                            !prefs.getString(KEY_TABS, null).isNullOrEmpty() || !prefs.getString(KEY_BOOKMARKS, null).isNullOrEmpty() ||
+                                !prefs.getString(backendKeyFor(KEY_TABS), null).isNullOrEmpty() ||
+                                !prefs.getString(backendKeyFor(KEY_BOOKMARKS), null).isNullOrEmpty() ||
+                                !prefs.getString(BACKEND_KEY, null).isNullOrEmpty()
+                        }
+                    }
+                    if (!recorded) {
+                        true
+                    } else {
+                        if (!deleteFromEveryBackend(listOf(KEY_TABS, KEY_BOOKMARKS), listOf(TAB_TYPE, BOOKMARK_TYPE))) return@withLock false
+                        withContext(Dispatchers.IO) {
                             synchronized(lock) {
-                                !prefs.getString(KEY_TABS, null).isNullOrEmpty() || !prefs.getString(KEY_BOOKMARKS, null).isNullOrEmpty() ||
-                                    !prefs.getString(backendKeyFor(KEY_TABS), null).isNullOrEmpty() ||
-                                    !prefs.getString(backendKeyFor(KEY_BOOKMARKS), null).isNullOrEmpty() ||
-                                    !prefs.getString(BACKEND_KEY, null).isNullOrEmpty()
+                                prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS)
+                                    .remove(backendKeyFor(KEY_TABS)).remove(backendKeyFor(KEY_BOOKMARKS)).remove(BACKEND_KEY).apply()
                             }
                         }
-                        if (!recorded) {
-                            true
-                        } else {
-                            if (!deleteFromEveryBackend(listOf(KEY_TABS, KEY_BOOKMARKS), listOf(TAB_TYPE, BOOKMARK_TYPE))) return@withContext false
-                            withContext(Dispatchers.IO) {
-                                synchronized(lock) {
-                                    prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS)
-                                        .remove(backendKeyFor(KEY_TABS)).remove(backendKeyFor(KEY_BOOKMARKS)).remove(BACKEND_KEY).apply()
-                                }
-                            }
-                            true
-                        }
+                        true
                     }
                 }
             }.getOrDefault(false)

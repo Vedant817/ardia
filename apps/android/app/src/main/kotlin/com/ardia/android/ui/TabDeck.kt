@@ -867,12 +867,15 @@ private fun GridTile(
                             }
                             var dragging = false
                             var pressFace: Offset? = null
+                            var dragEnded = false
+                            try {
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id }
                                 if (change == null || change.isConsumed) {
                                     if (dragging) {
                                         onReorderEnd(false)
+                                        dragEnded = true
                                         settleDrag()
                                     }
                                     break
@@ -881,6 +884,7 @@ private fun GridTile(
                                 if (!change.pressed) {
                                     if (dragging) {
                                         onReorderEnd(true)
+                                        dragEnded = true
                                         haptics.performHapticFeedback(HapticFeedbackType.GestureEnd)
                                         settleDrag()
                                     } else {
@@ -905,6 +909,12 @@ private fun GridTile(
                                         dragY.snapTo(adjusted.y)
                                     }
                                     onReorderMove(total)
+                                }
+                                }
+                            } finally {
+                                if (dragging && !dragEnded) {
+                                    onReorderEnd(false)
+                                    settleDrag()
                                 }
                             }
                         }
