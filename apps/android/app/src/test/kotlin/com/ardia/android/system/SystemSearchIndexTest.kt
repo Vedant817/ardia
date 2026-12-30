@@ -38,6 +38,20 @@ class SystemSearchIndexTest {
     }
 
     @Test
+    fun savedFingerprintsDropFailedPutsAndKeepFailedRemovals() {
+        val previous = mapOf("a" to "ha", "b" to "hb", "c" to "hc")
+        val current = mapOf("a" to "ha", "b" to "hb2", "d" to "hd")
+        val saved = SystemIndexDiff.savedFingerprints(previous, current, indexed = listOf("b", "d"), putSucceeded = setOf("b"), removeFailed = listOf("c"))
+        assertEquals(mapOf("a" to "ha", "b" to "hb2", "c" to "hc"), saved)
+    }
+
+    @Test
+    fun savedFingerprintsAfterResetKeepOnlySucceeded() {
+        val saved = SystemIndexDiff.savedFingerprints(null, mapOf("a" to "ha"), listOf("a"), emptySet(), emptyList())
+        assertTrue(saved.isEmpty())
+    }
+
+    @Test
     fun fingerprintsAreStableAndPartSensitive() {
         val first = SystemIndexDiff.fingerprint(listOf("Title", "https://x.example"))
         assertEquals(first, SystemIndexDiff.fingerprint(listOf("Title", "https://x.example")))
