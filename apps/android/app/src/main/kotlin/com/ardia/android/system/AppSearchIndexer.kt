@@ -74,7 +74,11 @@ internal object SystemIndexDiff {
     ): Map<String, String> {
         val saved = LinkedHashMap<String, String>()
         for ((id, value) in current) {
-            if (id !in indexed || id in putSucceeded) saved[id] = value
+            if (id !in indexed || id in putSucceeded) {
+                saved[id] = value
+            } else {
+                previous?.get(id)?.let { saved[id] = it }
+            }
         }
         if (previous != null) {
             for (id in removeFailed) previous[id]?.let { saved[id] = it }
@@ -138,25 +142,29 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     suspend fun forgetTabs(): Boolean {
         tabsJob?.cancel()
         tabsJob = null
-        val recorded = withContext(Dispatchers.IO) {
-            synchronized(lock) { !prefs.getString(KEY_TABS, null).isNullOrEmpty() }
-        }
-        if (!recorded) return true
-        val deleted = withTimeoutOrNull(FORGET_TIMEOUT_MS) {
+        return withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
-                val current = searchSession() ?: return@runCatching false
-                mutationLock.withLock { removeSchemaType(current, TAB_TYPE) }
-                true
+                mutationLock.withLock {
+                    withContext(NonCancellable) {
+                        val recorded = withContext(Dispatchers.IO) {
+                            synchronized(lock) { !prefs.getString(KEY_TABS, null).isNullOrEmpty() }
+                        }
+                        if (!recorded) {
+                            true
+                        } else {
+                            val current = searchSession() ?: return@withContext false
+                            removeSchemaType(current, TAB_TYPE)
+                            withContext(Dispatchers.IO) {
+                                synchronized(lock) {
+                                    prefs.edit().remove(KEY_TABS).remove(backendKeyFor(KEY_TABS)).remove(BACKEND_KEY).apply()
+                                }
+                            }
+                            true
+                        }
+                    }
+                }
             }.getOrDefault(false)
         } ?: false
-        if (deleted) {
-            withContext(Dispatchers.IO) {
-                synchronized(lock) {
-                    prefs.edit().remove(KEY_TABS).apply()
-                }
-            }
-        }
-        return deleted
     }
 
     suspend fun forgetAll(): Boolean {
@@ -164,30 +172,33 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         bookmarksJob?.cancel()
         tabsJob = null
         bookmarksJob = null
-        val recorded = withContext(Dispatchers.IO) {
-            synchronized(lock) {
-                !prefs.getString(KEY_TABS, null).isNullOrEmpty() || !prefs.getString(KEY_BOOKMARKS, null).isNullOrEmpty()
-            }
-        }
-        if (!recorded) return true
-        val deleted = withTimeoutOrNull(FORGET_TIMEOUT_MS) {
+        return withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
-                val current = searchSession() ?: return@runCatching false
                 mutationLock.withLock {
-                    removeSchemaType(current, TAB_TYPE)
-                    removeSchemaType(current, BOOKMARK_TYPE)
+                    withContext(NonCancellable) {
+                        val recorded = withContext(Dispatchers.IO) {
+                            synchronized(lock) {
+                                !prefs.getString(KEY_TABS, null).isNullOrEmpty() || !prefs.getString(KEY_BOOKMARKS, null).isNullOrEmpty()
+                            }
+                        }
+                        if (!recorded) {
+                            true
+                        } else {
+                            val current = searchSession() ?: return@withContext false
+                            removeSchemaType(current, TAB_TYPE)
+                            removeSchemaType(current, BOOKMARK_TYPE)
+                            withContext(Dispatchers.IO) {
+                                synchronized(lock) {
+                                    prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS)
+                                        .remove(backendKeyFor(KEY_TABS)).remove(backendKeyFor(KEY_BOOKMARKS)).remove(BACKEND_KEY).apply()
+                                }
+                            }
+                            true
+                        }
+                    }
                 }
-                true
             }.getOrDefault(false)
         } ?: false
-        if (deleted) {
-            withContext(Dispatchers.IO) {
-                synchronized(lock) {
-                    prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS).apply()
-                }
-            }
-        }
-        return deleted
     }
 
     private suspend fun reindexTabs(tabs: List<Tab>) {
@@ -229,6 +240,8 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
             },
         )
     }
+
+    private fun backendKeyFor(key: String): String = "$BACKEND_KEY.$key"
 
     private fun backendName(): String =
         sessionBackend ?: if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) BACKEND_PLATFORM else BACKEND_LOCAL
@@ -272,7 +285,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                     val backend = backendName()
                     val previous = withContext(Dispatchers.IO) {
                         synchronized(lock) {
-                            if (prefs.getString(BACKEND_KEY, null) != backend) null else SystemIndexDiff.decode(prefs.getString(key, null))
+                            if (prefs.getString(backendKeyFor(key), null) != backend) null else SystemIndexDiff.decode(prefs.getString(key, null))
                         }
                     }
                     val change = SystemIndexDiff.change(previous, fingerprints)
@@ -292,7 +305,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                             emptySet()
                         }
                         val saved = SystemIndexDiff.savedFingerprints(previous, fingerprints, change.indexed, putSucceeded, removeFailed)
-                        synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(saved)).putString(BACKEND_KEY, backend).apply() }
+                        synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(saved)).putString(backendKeyFor(key), backend).remove(BACKEND_KEY).apply() }
                     }
                 }
             }
