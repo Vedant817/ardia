@@ -158,7 +158,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                         if (!deleteFromEveryBackend(listOf(KEY_TABS), listOf(TAB_TYPE))) return@withLock false
                         withContext(Dispatchers.IO) {
                             synchronized(lock) {
-                                prefs.edit().remove(KEY_TABS).remove(backendKeyFor(KEY_TABS)).remove(BACKEND_KEY).apply()
+                                prefs.edit().remove(KEY_TABS).remove(backendKeyFor(KEY_TABS)).remove(backendHistoryKeyFor(KEY_TABS)).remove(BACKEND_KEY).apply()
                             }
                         }
                         true
@@ -191,7 +191,8 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                         withContext(Dispatchers.IO) {
                             synchronized(lock) {
                                 prefs.edit().remove(KEY_TABS).remove(KEY_BOOKMARKS)
-                                    .remove(backendKeyFor(KEY_TABS)).remove(backendKeyFor(KEY_BOOKMARKS)).remove(BACKEND_KEY).apply()
+                                    .remove(backendKeyFor(KEY_TABS)).remove(backendKeyFor(KEY_BOOKMARKS))
+                                    .remove(backendHistoryKeyFor(KEY_TABS)).remove(backendHistoryKeyFor(KEY_BOOKMARKS)).remove(BACKEND_KEY).apply()
                             }
                         }
                         true
@@ -202,12 +203,14 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     }
 
     private suspend fun reindexTabs(tabs: List<Tab>) {
-        val indexable = tabs
-            .filter { !it.isPrivate && IncomingLinks.isCleanId(it.id) && BrowserUrl.isWeb(it.url) && IncomingLinks.fits(it.url) }
-            .distinctBy { it.id }
-            .sortedByDescending { it.lastActiveMs }
-            .take(SystemIndexDiff.LIMIT)
-        val fingerprints = SystemIndexDiff.fingerprints(indexable.map { it.id to listOf(displayTitle(it.title, it.url), it.url) })
+        val (indexable, fingerprints) = withContext(Dispatchers.Default) {
+            val prepared = tabs
+                .filter { !it.isPrivate && IncomingLinks.isCleanId(it.id) && BrowserUrl.isWeb(it.url) && IncomingLinks.fits(it.url) }
+                .distinctBy { it.id }
+                .sortedByDescending { it.lastActiveMs }
+                .take(SystemIndexDiff.LIMIT)
+            prepared to SystemIndexDiff.fingerprints(prepared.map { it.id to listOf(displayTitle(it.title, it.url), it.url) })
+        }
         applyChange(
             schemaType = TAB_TYPE,
             namespace = TAB_NAMESPACE,
@@ -221,14 +224,16 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     }
 
     private suspend fun reindexBookmarks(bookmarks: List<Bookmark>) {
-        val indexable = bookmarks
-            .mapNotNull { bookmark ->
-                val url = bookmark.url ?: return@mapNotNull null
-                if (IncomingLinks.isCleanId(bookmark.id) && BrowserUrl.isWeb(url) && IncomingLinks.fits(url)) bookmark else null
-            }
-            .distinctBy { it.id }
-            .take(SystemIndexDiff.LIMIT)
-        val fingerprints = SystemIndexDiff.fingerprints(indexable.map { it.id to listOf(it.title, it.url.orEmpty()) })
+        val (indexable, fingerprints) = withContext(Dispatchers.Default) {
+            val prepared = bookmarks
+                .mapNotNull { bookmark ->
+                    val url = bookmark.url ?: return@mapNotNull null
+                    if (IncomingLinks.isCleanId(bookmark.id) && BrowserUrl.isWeb(url) && IncomingLinks.fits(url)) bookmark else null
+                }
+                .distinctBy { it.id }
+                .take(SystemIndexDiff.LIMIT)
+            prepared to SystemIndexDiff.fingerprints(prepared.map { it.id to listOf(it.title, it.url.orEmpty()) })
+        }
         applyChange(
             schemaType = BOOKMARK_TYPE,
             namespace = BOOKMARK_NAMESPACE,
@@ -242,6 +247,24 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     }
 
     private fun backendKeyFor(key: String): String = "$BACKEND_KEY.$key"
+
+    private fun backendHistoryKeyFor(key: String): String = "${backendKeyFor(key)}.history"
+
+    private fun saveFingerprints(key: String, values: Map<String, String>, backend: String) {
+        synchronized(lock) {
+            val known = LinkedHashSet<String>()
+            prefs.getString(backendHistoryKeyFor(key), null)?.split(",")?.filter { it.isNotEmpty() }?.let { known.addAll(it) }
+            prefs.getString(backendKeyFor(key), null)?.let { known.add(it) }
+            prefs.getString(BACKEND_KEY, null)?.let { known.add(it) }
+            known.add(backend)
+            prefs.edit()
+                .putString(key, SystemIndexDiff.encode(values))
+                .putString(backendKeyFor(key), backend)
+                .putString(backendHistoryKeyFor(key), known.joinToString(","))
+                .remove(BACKEND_KEY)
+                .apply()
+        }
+    }
 
     private fun backendName(): String =
         sessionBackend ?: if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) BACKEND_PLATFORM else BACKEND_LOCAL
@@ -290,6 +313,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                     sessionBackend?.let { add(it) }
                     for (key in keys) {
                         prefs.getString(backendKeyFor(key), null)?.let { add(it) }
+                        prefs.getString(backendHistoryKeyFor(key), null)?.split(",")?.filter { it.isNotEmpty() }?.let { addAll(it) }
                     }
                     prefs.getString(BACKEND_KEY, null)?.let { add(it) }
                 }
@@ -339,13 +363,14 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                         } else {
                             emptySet()
                         }
+                        saveFingerprints(key, SystemIndexDiff.savedFingerprints(previous, fingerprints, change.indexed, putSucceeded, emptyList()), backend)
                         val removeFailed = if (change.removed.isNotEmpty()) {
                             current.removeAsync(RemoveByDocumentIdRequest.Builder(namespace).addIds(change.removed).build()).awaitResult().failures.keys
                         } else {
                             emptySet()
                         }
                         val saved = SystemIndexDiff.savedFingerprints(previous, fingerprints, change.indexed, putSucceeded, removeFailed)
-                        synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(saved)).putString(backendKeyFor(key), backend).remove(BACKEND_KEY).apply() }
+                        saveFingerprints(key, saved, backend)
                     }
                 }
             }

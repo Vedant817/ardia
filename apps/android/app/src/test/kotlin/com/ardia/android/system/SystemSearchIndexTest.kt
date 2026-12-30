@@ -68,6 +68,16 @@ class SystemSearchIndexTest {
     }
 
     @Test
+    fun putsAreSavedBeforeRemovalsRun() {
+        val source = java.io.File("src/main/kotlin/com/ardia/android/system/AppSearchIndexer.kt").readText().replace("\r\n", "\n")
+        val apply = source.substringAfter("private suspend fun applyChange").substringBefore("private fun document")
+        val firstSave = apply.indexOf("putSucceeded, emptyList())")
+        val removal = apply.indexOf("removeAsync(RemoveByDocumentIdRequest")
+        assertTrue(firstSave >= 0 && removal > firstSave)
+        assertTrue("backendHistoryKeyFor" in source)
+    }
+
+    @Test
     fun forgetClearsEveryPreviouslyUsedBackend() {
         val source = java.io.File("src/main/kotlin/com/ardia/android/system/AppSearchIndexer.kt").readText().replace("\r\n", "\n")
         assertTrue("deleteFromEveryBackend(listOf(KEY_TABS), listOf(TAB_TYPE))" in source)
