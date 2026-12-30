@@ -17,6 +17,34 @@ class DeckReorderTest {
     }
 
     @Test
+    fun groupedDragMovesWithinTheGroupInBackingOrder() {
+        val groupOf = { id: String -> if (id == "a" || id == "c") "g1" else null }
+        val move = DeckReorder.groupedMove("a", over = "c", display = listOf("a", "c", "b"), backing = listOf("a", "b", "c"), groupOf)
+        assertEquals(DeckMove("a", null), move)
+        assertEquals(listOf("b", "c", "a"), applied(requireNotNull(move), listOf("a", "b", "c")))
+    }
+
+    @Test
+    fun groupedDragBackToTheGroupFront() {
+        val groupOf = { id: String -> if (id == "a" || id == "c") "g1" else null }
+        val move = DeckReorder.groupedMove("a", over = "c", display = listOf("c", "a", "b"), backing = listOf("b", "c", "a"), groupOf)
+        assertEquals(DeckMove("a", "b"), move)
+        assertEquals(listOf("a", "b", "c"), applied(requireNotNull(move), listOf("b", "c", "a")))
+    }
+
+    @Test
+    fun ungroupedDragKeepsThePlainMove() {
+        val move = DeckReorder.groupedMove("b", over = "a", display = listOf("a", "c", "b"), backing = listOf("a", "b", "c")) { null }
+        assertEquals(DeckMove("b", "a"), move)
+    }
+
+    @Test
+    fun filteredDisplayFallsBackToThePlainMove() {
+        val move = DeckReorder.groupedMove("a", over = "c", display = listOf("a", "c"), backing = listOf("a", "b", "c")) { id -> if (id == "a" || id == "c") "g1" else null }
+        assertEquals(DeckMove("a", null), move)
+    }
+
+    @Test
     fun tileDisposalEndsTheParentDrag() {
         val source = java.io.File("src/main/kotlin/com/ardia/android/ui/TabDeck.kt").readText().replace("\r\n", "\n")
         val loop = source.substringAfter("var dragEnded = false")

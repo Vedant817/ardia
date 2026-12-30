@@ -588,7 +588,9 @@ private fun TabGrid(
             dx * dx + dy * dy
         } ?: return
         val targetId = target.key as? String ?: return
-        val move = DeckReorder.move(id, over = targetId, order = order) ?: return
+        val groupIds = HashMap<String, String>()
+        groups.forEach { group -> group.tabIds.forEach { groupIds.putIfAbsent(it, group.id) } }
+        val move = DeckReorder.groupedMove(id, over = targetId, display = order, backing = browser.visibleTabs(incognito).map { it.id }) { groupIds[it] } ?: return
         browser.moveTab(move.id, move.before)
         if (selectionGate.tryFire()) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
@@ -661,7 +663,7 @@ private fun TabGrid(
                     onReorderStart = { point ->
                         val item = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == tab.id }
                         dragId = tab.id
-                        dragOriginal = latestTabs.map { it.id }
+                        dragOriginal = browser.visibleTabs(incognito).map { it.id }
                         dragOrigin = Offset((item?.offset?.x ?: 0).toFloat() + point.x, (item?.offset?.y ?: 0).toFloat() + headerPx + point.y)
                         dragPointer = dragOrigin
                     },
@@ -672,7 +674,7 @@ private fun TabGrid(
                     onReorderEnd = { landed ->
                         val id = dragId
                         if (!landed && id != null) {
-                            DeckReorder.restore(id, order = latestTabs.map { it.id }, original = dragOriginal)?.let { move ->
+                            DeckReorder.restore(id, order = browser.visibleTabs(incognito).map { it.id }, original = dragOriginal)?.let { move ->
                                 browser.moveTab(move.id, move.before)
                             }
                         }
