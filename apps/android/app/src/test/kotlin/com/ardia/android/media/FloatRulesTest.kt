@@ -61,6 +61,24 @@ class FloatRulesTest {
     }
 
     @Test
+    fun floatRevalidationComparesAgainstTheDisplayedPage() {
+        val browser = java.io.File("src/main/kotlin/com/ardia/android/browse/Browser.kt").readText().replace("\r\n", "\n")
+        val revalidate = browser.substringAfter("private fun revalidateFloat()").substringBefore("\n    }")
+        assertTrue("FloatRules.pageId(" in revalidate)
+        val appRoot = java.io.File("src/main/kotlin/com/ardia/android/ui/AppRoot.kt").readText().replace("\r\n", "\n")
+        assertTrue("FloatingVideoOverlay(browser, FloatRules.pageId(" in appRoot)
+    }
+
+    @Test
+    fun forgetEverythingClearsLocalDataBeforeAwaitingTheIndex() {
+        val browser = java.io.File("src/main/kotlin/com/ardia/android/browse/Browser.kt").readText().replace("\r\n", "\n")
+        val forget = browser.substringAfter("private suspend fun forgetEverything").substringBefore("\n    fun persistShown")
+        val local = forget.indexOf("clearBrowsingData")
+        val index = forget.indexOf("searchIndexer.forgetTabs")
+        assertTrue(local >= 0 && index > local)
+    }
+
+    @Test
     fun tabsInUseProtectsTheFloatingPage() {
         val browser = java.io.File("src/main/kotlin/com/ardia/android/browse/Browser.kt").readText().replace("\r\n", "\n")
         val tabsInUse = browser.substringAfter("fun tabsInUse()").substringBefore("\n    }")
