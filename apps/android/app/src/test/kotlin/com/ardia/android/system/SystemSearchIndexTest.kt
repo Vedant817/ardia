@@ -46,9 +46,33 @@ class SystemSearchIndexTest {
     }
 
     @Test
+    fun savedFingerprintsKeepPreviousHashForFailedReplacements() {
+        val previous = mapOf("a" to "ha", "b" to "hb")
+        val current = mapOf("a" to "ha", "b" to "hb2", "c" to "hc")
+        val saved = SystemIndexDiff.savedFingerprints(previous, current, indexed = listOf("b", "c"), putSucceeded = emptySet(), removeFailed = emptyList())
+        assertEquals(mapOf("a" to "ha", "b" to "hb"), saved)
+    }
+
+    @Test
     fun savedFingerprintsAfterResetKeepOnlySucceeded() {
         val saved = SystemIndexDiff.savedFingerprints(null, mapOf("a" to "ha"), listOf("a"), emptySet(), emptyList())
         assertTrue(saved.isEmpty())
+    }
+
+    @Test
+    fun backendIsTrackedPerSchema() {
+        val source = java.io.File("src/main/kotlin/com/ardia/android/system/AppSearchIndexer.kt").readText().replace("\r\n", "\n")
+        assertTrue("backendKeyFor(key)" in source)
+        assertFalse("prefs.getString(BACKEND_KEY, null) != backend" in source)
+    }
+
+    @Test
+    fun forgetWaitsForInFlightMutationsBeforeDecidingTheIndexIsEmpty() {
+        val source = java.io.File("src/main/kotlin/com/ardia/android/system/AppSearchIndexer.kt").readText().replace("\r\n", "\n")
+        val forgetTabs = source.substringAfter("suspend fun forgetTabs()").substringBefore("suspend fun forgetAll()")
+        val lock = forgetTabs.indexOf("mutationLock.withLock")
+        val recorded = forgetTabs.indexOf("prefs.getString(KEY_TABS, null)")
+        assertTrue(lock >= 0 && recorded > lock)
     }
 
     @Test
