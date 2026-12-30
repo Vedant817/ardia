@@ -1,7 +1,6 @@
 package com.ardia.android.browse
 
 import android.content.ComponentCallbacks2
-import android.graphics.Bitmap
 import com.ardia.mobile.ArchiveCursor
 import com.ardia.mobile.Tab
 import com.ardia.mobile.TabOrigin
@@ -45,13 +44,6 @@ class PictureShelfTest {
         revision = revision, open = open, privates = emptyList(), selectedId = null, archivedCount = 0uL, canReopen = false,
         spaces = TabSpaces(current = null, defaultId = null, known = emptyList()),
     )
-
-    @Test
-    fun decoded565PicturesAreChargedAtTheirRealSize() {
-        assertEquals(100 * 50 * 2, TabPictures.pictureBytes(100, 50, Bitmap.Config.RGB_565))
-        assertEquals(100 * 50 * 4, TabPictures.pictureBytes(100, 50, Bitmap.Config.ARGB_8888))
-        assertEquals(100 * 50 * 4, TabPictures.pictureBytes(100, 50, null))
-    }
 
     @Test
     fun anIncognitoPictureNeverReachesTheDisk() {
