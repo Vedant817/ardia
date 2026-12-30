@@ -48,5 +48,9 @@ ardia_use_rustup_toolchain() {
     echo "error: rustup which cargo gave '$cargo_bin', not an executable" >&2
     return 1
   fi
-  export PATH="${cargo_bin%/*}:$PATH"
+  local cargo_dir="${cargo_bin%/*}"
+  if command -v cygpath >/dev/null 2>&1; then
+    cargo_dir=$(cygpath -u "$cargo_dir")
+  fi
+  export PATH="$cargo_dir:$PATH"
 }

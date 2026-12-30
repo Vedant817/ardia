@@ -310,7 +310,14 @@ fi
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 export SOURCE_DATE_EPOCH=0
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/ardia --remap-path-prefix=$cargo_home=/cargo"
+rustflags=()
+if [[ -n "${RUSTFLAGS:-}" ]]; then
+  read -r -a rustflags <<<"${RUSTFLAGS}"
+fi
+rustflags+=("--remap-path-prefix=$root=/ardia" "--remap-path-prefix=$cargo_home=/cargo")
+encoded_rustflags=$(printf '%s\x1f' "${rustflags[@]}")
+export CARGO_ENCODED_RUSTFLAGS="${encoded_rustflags%$'\x1f'}"
+unset RUSTFLAGS
 mkdir -p "$work" "$out/stamps"
 cd "$root"
 depfiles=()
