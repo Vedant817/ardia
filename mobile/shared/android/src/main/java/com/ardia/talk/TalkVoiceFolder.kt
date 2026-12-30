@@ -106,8 +106,7 @@ object TalkVoiceFolder {
         val path = folder.toPath().resolve(pinned.path).also(onIdentity)
         val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         if (!attributes.isRegularFile) return null
-        val changed = runCatching { Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS) as? FileTime }.getOrNull()
-            ?: if (System.getProperty("os.name")?.startsWith("Windows") == true) attributes.creationTime() else return null
+        val changed = runCatching { Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS) as? FileTime }.getOrNull() ?: return null
         val modified = attributes.lastModifiedTime().to(TimeUnit.NANOSECONDS)
         "${pinned.path}\t${attributes.size()}\t$modified\t${changed.to(TimeUnit.NANOSECONDS)}\t${attributes.fileKey()}"
     }.getOrElse { if (it is NoSuchFileException || it is UnsupportedOperationException || it is IllegalArgumentException) null else throw it }
@@ -235,9 +234,7 @@ object TalkVoiceFolder {
         var removed = false
         for (entry in store.listFiles().orEmpty()) {
             val path = entry.toPath()
-            if (Files.isSymbolicLink(path) && !leases.held(entry.name)) {
-                if (Files.deleteIfExists(path)) removed = true
-            }
+            if (Files.isSymbolicLink(path) && !leases.held(entry.name) && Files.deleteIfExists(path)) removed = true
         }
         if (removed) syncDirectory(store)
     }
@@ -392,9 +389,7 @@ object TalkVoiceFolder {
         val canonical = runCatching { folder.canonicalFile }.getOrNull() ?: return refuse("the voice folder can't be read")
         val resolved = if (Files.isSymbolicLink(canonical.toPath())) {
             runCatching { canonical.toPath().toRealPath().toFile() }.getOrNull() ?: canonical
-        } else {
-            canonical
-        }
+        } else canonical
         if (roots.none { root -> isContained(root, resolved) }) return refuse("the voice folder is outside the app's own storage")
         if (!isRealDirectory(resolved)) return refuse("the voice folder is missing")
         layoutProblem(resolved, resolved, files, extra = emptySet())?.let { return refuse(it) }
@@ -470,9 +465,7 @@ object TalkVoiceFolder {
             if (Files.isSymbolicLink(dirPath)) throw IllegalStateException("the staging folder holds a link")
             if (!Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)) {
                 Files.createDirectory(dirPath)
-            } else if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
-                throw IllegalStateException("the staging folder isn't a directory")
-            }
+            } else if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) throw IllegalStateException("the staging folder isn't a directory")
             if (!isContained(incomingCanonical, dir)) throw IllegalStateException("the staging path escapes the voice folder")
             dirsToSync += dir
         }
@@ -537,9 +530,8 @@ object TalkVoiceFolder {
 
     private fun syncDirectory(dir: File) {
         if (!isRealDirectory(dir)) throw IllegalStateException("cannot sync non-directory ${dir.name}")
-        try {
-            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
-        } catch (_: AccessDeniedException) {
+        try { FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) } } catch (failure: AccessDeniedException) {
+            if (System.getProperty("os.name")?.startsWith("Windows") != true) throw failure
         }
         onSync(dir)
     }
@@ -569,9 +561,7 @@ object TalkVoiceFolder {
     private fun checkedNeededBytes(files: List<Pinned>, margin: Long): Long {
         var total = margin
         for (pinned in files) {
-            if (pinned.bytes < 0 || pinned.bytes > Long.MAX_VALUE - total) {
-                throw IllegalStateException("voice size exceeds storage bounds")
-            }
+            if (pinned.bytes < 0 || pinned.bytes > Long.MAX_VALUE - total) throw IllegalStateException("voice size exceeds storage bounds")
             total += pinned.bytes
         }
         return total

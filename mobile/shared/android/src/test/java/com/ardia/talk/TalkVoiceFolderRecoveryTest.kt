@@ -51,8 +51,6 @@ class TalkVoiceFolderRecoveryTest {
 
     @Test
     fun aSameSizeOverwriteThatRestoresTheModifiedTimeIsHashedAgain() {
-        val probe = File(Files.createTempDirectory("talk-ctime").toFile(), "probe").apply { writeText("x") }
-        assumeTrue(runCatching { Files.getAttribute(probe.toPath(), "unix:ctime") }.isSuccess)
         val installed = install()
         assertEquals(installed, TalkVoiceFolder.staged(store, pinned))
         val model = File(installed, "model.q8.gguf")
@@ -66,6 +64,8 @@ class TalkVoiceFolderRecoveryTest {
 
     @Test
     fun aCopiedFileChangedBeforeCommitFailsTheInstall() {
+        val probe = File(Files.createTempDirectory("talk-ctime").toFile(), "probe").apply { writeText("x") }
+        assumeTrue(runCatching { Files.getAttribute(probe.toPath(), "unix:ctime") }.isSuccess)
         val failure = runCatching {
             TalkVoiceFolder.install(store, pinned) { pin ->
                 if (pin.path == "voices/Harper.safetensors") {
@@ -153,6 +153,8 @@ class TalkVoiceFolderRecoveryTest {
 
     @Test
     fun aSecurityFailureReadingMetadataAfterHashingKeepsTheInstalledCopy() {
+        val probe = File(Files.createTempDirectory("talk-ctime").toFile(), "probe").apply { writeText("x") }
+        assumeTrue(runCatching { Files.getAttribute(probe.toPath(), "unix:ctime") }.isSuccess)
         val installed = install()
         TalkVoiceFolder.resetLeasesForTests(store)
         var hashed = false
