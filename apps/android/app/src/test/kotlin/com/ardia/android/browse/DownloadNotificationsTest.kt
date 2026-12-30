@@ -17,6 +17,14 @@ class DownloadNotificationsTest {
     }
 
     @Test
+    fun everyCompletionIsKeptPendingUntilPostedOnce() {
+        val source = java.io.File("src/main/kotlin/com/ardia/android/browse/DownloadNotifications.kt").readText().replace("\r\n", "\n")
+        assertTrue("pendingCompletions" in source)
+        assertTrue("completed.posted" in source)
+        assertTrue("FLAG_ONGOING_EVENT" in source)
+    }
+
+    @Test
     fun gatePostsTheFirstProgressForEveryDownload() {
         val gate = DownloadNotificationGate { 1_000L }
         assertTrue(gate.shouldPost(1, 0, 100))

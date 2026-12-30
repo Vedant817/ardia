@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import com.ardia.android.ArdiaRustApp
 import com.ardia.android.Launch
 import com.ardia.android.system.IncomingLinks
@@ -81,12 +82,32 @@ class DownloadNotifications internal constructor(
     private val ids = ConcurrentHashMap<Long, Int>()
     private val nextId = AtomicInteger(FIRST_NOTIFICATION_ID)
     private val channelReady = java.util.concurrent.atomic.AtomicBoolean(false)
-    private data class Completed(val id: Long, val fileName: String, val failed: Boolean)
+    private class Completed(val id: Long, val fileName: String, val failed: Boolean) {
+        var posted: Boolean = false
+    }
 
-    @Volatile private var lastCompleted: Completed? = null
+    private val completionLock = Any()
+    private val pendingCompletions = LinkedHashMap<Long, Completed>()
+
+    init {
+        clearStaleProgress()
+    }
+
+    private fun clearStaleProgress() {
+        runCatching {
+            manager?.activeNotifications?.forEach { shown ->
+                val ongoing = shown.notification.flags and Notification.FLAG_ONGOING_EVENT != 0
+                if (shown.id >= FIRST_NOTIFICATION_ID && ongoing) manager?.cancel(shown.id)
+            }
+        }
+    }
+
+    private fun notificationsEnabled(): Boolean =
+        runCatching { NotificationManagerCompat.from(context).areNotificationsEnabled() }.getOrDefault(true)
 
     fun started(id: Long, fileName: String, totalBytes: Long?, isPrivate: Boolean) {
         if (isPrivate) return
+        synchronized(completionLock) { pendingCompletions.remove(id) }
         announcementId(id)
         gate.forget(id)
         post(id, build(id, fileName, receivedBytes = 0, totalBytes = totalBytes, ongoing = true))
@@ -106,8 +127,14 @@ class DownloadNotifications internal constructor(
     }
 
     fun repostCompleted() {
-        val completed = lastCompleted ?: return
-        postCompleted(completed)
+        synchronized(completionLock) {
+            for (completed in pendingCompletions.values) {
+                if (!completed.posted) {
+                    postCompleted(completed)
+                    completed.posted = true
+                }
+            }
+        }
     }
 
     fun finished(id: Long, fileName: String, isPrivate: Boolean, failed: Boolean) {
@@ -115,8 +142,17 @@ class DownloadNotifications internal constructor(
             withdraw(id)
             return
         }
-        lastCompleted = Completed(id, fileName, failed)
-        postCompleted(lastCompleted!!)
+        synchronized(completionLock) {
+            val completed = Completed(id, fileName, failed)
+            pendingCompletions[id] = completed
+            while (pendingCompletions.size > MAX_PENDING_COMPLETIONS) {
+                pendingCompletions.remove(pendingCompletions.keys.first())
+            }
+            if (notificationsEnabled()) {
+                postCompleted(completed)
+                completed.posted = true
+            }
+        }
         forget(id)
     }
 
@@ -219,6 +255,7 @@ class DownloadNotifications internal constructor(
         private const val CHANNEL = "downloads"
         private const val FIRST_NOTIFICATION_ID = 171_000
         private const val OPEN_REQUEST = 171_001
+        private const val MAX_PENDING_COMPLETIONS = 16
         private val launchToken: String = java.util.UUID.randomUUID().toString()
 
         internal fun acceptsLaunch(token: String?): Boolean = token != null && token == launchToken
