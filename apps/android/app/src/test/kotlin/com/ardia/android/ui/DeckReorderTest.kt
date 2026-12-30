@@ -17,6 +17,14 @@ class DeckReorderTest {
     }
 
     @Test
+    fun tileDisposalEndsTheParentDrag() {
+        val source = java.io.File("src/main/kotlin/com/ardia/android/ui/TabDeck.kt").readText().replace("\r\n", "\n")
+        val loop = source.substringAfter("var dragEnded = false")
+        assertTrue("finally {" in loop.substringBefore("TabFace(tab, title"))
+        assertTrue(loop.contains("if (dragging && !dragEnded)"))
+    }
+
+    @Test
     fun movingForwardLandsAfterTheTarget() {
         val move = DeckReorder.move("a", over = "c", order = order)
         assertEquals(DeckMove("a", "d"), move)

@@ -60,6 +60,14 @@ class SystemSearchIndexTest {
     }
 
     @Test
+    fun forgetDeletionsStayWithinTheTimeoutBudget() {
+        val source = java.io.File("src/main/kotlin/com/ardia/android/system/AppSearchIndexer.kt").readText().replace("\r\n", "\n")
+        val forgets = source.substringAfter("suspend fun forgetTabs()").substringBefore("private suspend fun reindexTabs")
+        assertFalse("NonCancellable" in forgets)
+        assertTrue("withTimeoutOrNull(FORGET_TIMEOUT_MS)" in forgets)
+    }
+
+    @Test
     fun forgetClearsEveryPreviouslyUsedBackend() {
         val source = java.io.File("src/main/kotlin/com/ardia/android/system/AppSearchIndexer.kt").readText().replace("\r\n", "\n")
         assertTrue("deleteFromEveryBackend(listOf(KEY_TABS), listOf(TAB_TYPE))" in source)
