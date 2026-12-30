@@ -10,6 +10,7 @@ import androidx.appsearch.app.RemoveByDocumentIdRequest
 import androidx.appsearch.app.SearchSpec
 import androidx.appsearch.app.SetSchemaRequest
 import androidx.appsearch.localstorage.LocalStorage
+import androidx.appsearch.platformstorage.PlatformStorage
 import com.ardia.android.ui.shownHost
 import com.ardia.browser.BrowserUrl
 import com.ardia.mobile.Bookmark
@@ -189,6 +190,9 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         )
     }
 
+    private fun backendName(): String =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) BACKEND_PLATFORM else BACKEND_LOCAL
+
     private suspend fun applyChange(
         schemaType: String,
         namespace: String,
@@ -196,7 +200,12 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         fingerprints: Map<String, String>,
         document: (String) -> GenericDocument,
     ) {
-        val previous = withContext(Dispatchers.IO) { synchronized(lock) { SystemIndexDiff.decode(prefs.getString(key, null)) } }
+        val backend = backendName()
+        val previous = withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                if (prefs.getString(BACKEND_KEY, null) != backend) null else SystemIndexDiff.decode(prefs.getString(key, null))
+            }
+        }
         val change = SystemIndexDiff.change(previous, fingerprints)
         if (change.isEmpty) return
         val current = searchSession() ?: return
@@ -211,7 +220,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
             if (change.removed.isNotEmpty()) {
                 current.removeAsync(RemoveByDocumentIdRequest.Builder(namespace).addIds(change.removed).build()).awaitResult()
             }
-            synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(fingerprints)).apply() }
+            synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(fingerprints)).putString(BACKEND_KEY, backend).apply() }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -240,10 +249,16 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
             withContext(Dispatchers.IO) {
                 runCatching {
                     withTimeoutOrNull(SESSION_TIMEOUT_MS) {
-                        val created = LocalStorage.createSearchSessionAsync(
-                            LocalStorage.SearchContext.Builder(appContext, DATABASE).build(),
-                        ).awaitResult()
-                        created.setSchemaAsync(schemaRequest()).awaitResult()
+                        val created = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                            PlatformStorage.createSearchSessionAsync(
+                                PlatformStorage.SearchContext.Builder(appContext, DATABASE).build(),
+                            ).awaitResult()
+                        } else {
+                            LocalStorage.createSearchSessionAsync(
+                                LocalStorage.SearchContext.Builder(appContext, DATABASE).build(),
+                            ).awaitResult()
+                        }
+                        created.setSchemaAsync(schemaRequest(displayedBySystem = backendName() == BACKEND_PLATFORM)).awaitResult()
                         session = created
                         created
                     }
@@ -252,12 +267,17 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    private fun schemaRequest(): SetSchemaRequest = SetSchemaRequest.Builder()
-        .addSchemas(schemaOf(TAB_TYPE), schemaOf(BOOKMARK_TYPE))
-        .build()
+    private fun schemaRequest(displayedBySystem: Boolean): SetSchemaRequest {
+        val builder = SetSchemaRequest.Builder().addSchemas(schemaOf(TAB_TYPE), schemaOf(BOOKMARK_TYPE))
+        if (displayedBySystem) {
+            builder.setSchemaTypeDisplayedBySystem(TAB_TYPE, true)
+            builder.setSchemaTypeDisplayedBySystem(BOOKMARK_TYPE, true)
+        }
+        return builder.build()
+    }
 
     private suspend fun removeSchemaType(current: AppSearchSession, schemaType: String) {
-        current.removeAsync(schemaType, SearchSpec.Builder().addFilterSchemas(schemaType).build()).awaitResult()
+        current.removeAsync("", SearchSpec.Builder().addFilterSchemas(schemaType).build()).awaitResult()
     }
 
     private fun schemaOf(type: String): AppSearchSchema = AppSearchSchema.Builder(type)
@@ -279,6 +299,9 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         private const val DATABASE = "ardia"
         private const val KEY_TABS = "system.spotlight.tabs"
         private const val KEY_BOOKMARKS = "system.spotlight.bookmarks"
+        private const val BACKEND_KEY = "system.spotlight.backend"
+        private const val BACKEND_PLATFORM = "platform"
+        private const val BACKEND_LOCAL = "local"
         private const val TAB_TYPE = "Tab"
         private const val BOOKMARK_TYPE = "Bookmark"
         private const val TAB_NAMESPACE = "ardia.tab"

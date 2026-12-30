@@ -508,6 +508,7 @@ dependencies {
     implementation("com.google.mlkit:genai-prompt:1.0.0")
     implementation("androidx.appsearch:appsearch:1.1.0")
     implementation("androidx.appsearch:appsearch-local-storage:1.1.0")
+    implementation("androidx.appsearch:appsearch-platform-storage:1.1.0")
     testImplementation("net.java.dev.jna:jna:5.19.1")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }
