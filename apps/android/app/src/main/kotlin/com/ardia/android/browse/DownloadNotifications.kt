@@ -205,7 +205,7 @@ class DownloadNotifications internal constructor(
         if (percent >= 0) {
             if (Build.VERSION.SDK_INT >= 36) {
                 builder
-                    .setStyle(NotificationCompat.ProgressStyle().addProgressSegment(NotificationCompat.ProgressStyle.Segment(percent)).setProgress(percent))
+                    .setStyle(NotificationCompat.ProgressStyle().addProgressSegment(NotificationCompat.ProgressStyle.Segment(100)).setProgress(percent))
                     .setRequestPromotedOngoing(true)
             }
         }

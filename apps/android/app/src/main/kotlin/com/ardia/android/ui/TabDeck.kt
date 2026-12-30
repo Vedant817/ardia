@@ -866,6 +866,7 @@ private fun GridTile(
                                 }
                             }
                             var dragging = false
+                            var pressFace: Offset? = null
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id }
@@ -891,13 +892,17 @@ private fun GridTile(
                                 if (!dragging && total.getDistance() > viewConfiguration.touchSlop) {
                                     dragging = true
                                     lifted = true
+                                    pressFace = tileBoundsRef[0]?.let { Offset(it.left, it.top) }
                                     onReorderStart(origin)
                                 }
                                 if (dragging) {
                                     change.consume()
+                                    val face = tileBoundsRef[0]
+                                    val base = pressFace
+                                    val adjusted = if (face != null && base != null) total - (Offset(face.left, face.top) - base) else total
                                     scope.launch {
-                                        dragX.snapTo(total.x)
-                                        dragY.snapTo(total.y)
+                                        dragX.snapTo(adjusted.x)
+                                        dragY.snapTo(adjusted.y)
                                     }
                                     onReorderMove(total)
                                 }

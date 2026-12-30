@@ -318,6 +318,7 @@ class Browser(
                 }
             }
         }
+        scope.launch { incognito.collect { revalidateFloat() } }
         scope.launch { nowPlaying.shelf.collect { revalidateFloat() } }
         scope.launch { store.settingValues.collect { revalidateFloat() } }
         scope.launch { store.snapshot.collect { revalidateFloat() } }
@@ -900,10 +901,10 @@ class Browser(
         libraryState.value = null
         settingsState.value = false
         archiveState.value = false
-        searchIndexer.forgetTabs()
+        val indexGone = searchIndexer.forgetTabs()
         val picturesGone = pictures.clear()
         val dataGone = clearBrowsingData(null, history = true, cookies = true, cache = true, stillWanted)
-        return tabsGone && picturesGone && dataGone
+        return tabsGone && picturesGone && dataGone && indexGone
     }
 
     fun persistShown() {
