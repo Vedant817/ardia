@@ -905,9 +905,9 @@ class Browser(
         libraryState.value = null
         settingsState.value = false
         archiveState.value = false
-        val indexGone = searchIndexer.forgetTabs()
         val picturesGone = pictures.clear()
         val dataGone = clearBrowsingData(null, history = true, cookies = true, cache = true, stillWanted)
+        val indexGone = searchIndexer.forgetTabs()
         return tabsGone && picturesGone && dataGone && indexGone
     }
 
@@ -1010,7 +1010,7 @@ class Browser(
             owner == null ||
             !FloatRules.stillFloats(
                 floatingId = id,
-                currentId = selectedTab.value?.id,
+                currentId = FloatRules.pageId(surfaceState.value, selectedTab.value?.id),
                 media = media,
                 miniPlayer = miniPlayer,
                 automatic = automatic,
