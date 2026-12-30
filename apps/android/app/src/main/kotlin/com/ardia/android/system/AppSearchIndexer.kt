@@ -65,6 +65,23 @@ internal object SystemIndexDiff {
         return digest.digest().joinToString("") { "%02x".format(it) }.take(16)
     }
 
+    fun savedFingerprints(
+        previous: Map<String, String>?,
+        current: Map<String, String>,
+        indexed: Collection<String>,
+        putSucceeded: Set<String>,
+        removeFailed: Collection<String>,
+    ): Map<String, String> {
+        val saved = LinkedHashMap<String, String>()
+        for ((id, value) in current) {
+            if (id !in indexed || id in putSucceeded) saved[id] = value
+        }
+        if (previous != null) {
+            for (id in removeFailed) previous[id]?.let { saved[id] = it }
+        }
+        return saved
+    }
+
     fun encode(values: Map<String, String>): String =
         values.entries.sortedBy { it.key }.joinToString(";") { "${it.key}=${it.value}" }
 
@@ -100,6 +117,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     private val lock = Any()
     private val sessionLock = Mutex()
     private val mutationLock = Mutex()
+    @Volatile private var sessionBackend: String? = null
 
     fun scheduleTabs(tabs: List<Tab>) {
         tabsJob?.cancel()
@@ -120,6 +138,10 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     suspend fun forgetTabs(): Boolean {
         tabsJob?.cancel()
         tabsJob = null
+        val recorded = withContext(Dispatchers.IO) {
+            synchronized(lock) { !prefs.getString(KEY_TABS, null).isNullOrEmpty() }
+        }
+        if (!recorded) return true
         val deleted = withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
                 val current = searchSession() ?: return@runCatching false
@@ -142,6 +164,12 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
         bookmarksJob?.cancel()
         tabsJob = null
         bookmarksJob = null
+        val recorded = withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                !prefs.getString(KEY_TABS, null).isNullOrEmpty() || !prefs.getString(KEY_BOOKMARKS, null).isNullOrEmpty()
+            }
+        }
+        if (!recorded) return true
         val deleted = withTimeoutOrNull(FORGET_TIMEOUT_MS) {
             runCatching {
                 val current = searchSession() ?: return@runCatching false
@@ -203,7 +231,32 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     }
 
     private fun backendName(): String =
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) BACKEND_PLATFORM else BACKEND_LOCAL
+        sessionBackend ?: if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) BACKEND_PLATFORM else BACKEND_LOCAL
+
+    private suspend fun createBackendSession(): AppSearchSession? {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            val platform = withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+                runCatching {
+                    PlatformStorage.createSearchSessionAsync(
+                        PlatformStorage.SearchContext.Builder(appContext, DATABASE).build(),
+                    ).awaitResult()
+                }.getOrNull()
+            }
+            if (platform != null) {
+                sessionBackend = BACKEND_PLATFORM
+                return platform
+            }
+        }
+        val local = withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+            runCatching {
+                LocalStorage.createSearchSessionAsync(
+                    LocalStorage.SearchContext.Builder(appContext, DATABASE).build(),
+                ).awaitResult()
+            }.getOrNull()
+        }
+        if (local != null) sessionBackend = BACKEND_LOCAL
+        return local
+    }
 
     private suspend fun applyChange(
         schemaType: String,
@@ -228,13 +281,18 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
                             removeSchemaType(current, schemaType)
                             synchronized(lock) { prefs.edit().remove(key).apply() }
                         }
-                        if (change.indexed.isNotEmpty()) {
-                            current.putAsync(PutDocumentsRequest.Builder().addGenericDocuments(change.indexed.map(document)).build()).awaitResult()
+                        val putSucceeded = if (change.indexed.isNotEmpty()) {
+                            current.putAsync(PutDocumentsRequest.Builder().addGenericDocuments(change.indexed.map(document)).build()).awaitResult().successes.keys
+                        } else {
+                            emptySet()
                         }
-                        if (change.removed.isNotEmpty()) {
-                            current.removeAsync(RemoveByDocumentIdRequest.Builder(namespace).addIds(change.removed).build()).awaitResult()
+                        val removeFailed = if (change.removed.isNotEmpty()) {
+                            current.removeAsync(RemoveByDocumentIdRequest.Builder(namespace).addIds(change.removed).build()).awaitResult().failures.keys
+                        } else {
+                            emptySet()
                         }
-                        synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(fingerprints)).putString(BACKEND_KEY, backend).apply() }
+                        val saved = SystemIndexDiff.savedFingerprints(previous, fingerprints, change.indexed, putSucceeded, removeFailed)
+                        synchronized(lock) { prefs.edit().putString(key, SystemIndexDiff.encode(saved)).putString(BACKEND_KEY, backend).apply() }
                     }
                 }
             }
@@ -246,7 +304,7 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
     }
 
     private fun document(namespace: String, schemaType: String, id: String, title: String, url: String): GenericDocument {
-        val builder = GenericDocument.Builder<GenericDocument.Builder<*>>(namespace, schemaType, id)
+        val builder = GenericDocument.Builder<GenericDocument.Builder<*>>(namespace, id, schemaType)
         return builder
             .setCreationTimestampMillis(System.currentTimeMillis())
             .setScore(1)
@@ -265,16 +323,8 @@ class SystemSearchIndexer(context: Context, private val scope: CoroutineScope) {
             session?.let { return@withLock it }
             withContext(Dispatchers.IO) {
                 runCatching {
+                    val created = createBackendSession() ?: return@runCatching null
                     withTimeoutOrNull(SESSION_TIMEOUT_MS) {
-                        val created = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                            PlatformStorage.createSearchSessionAsync(
-                                PlatformStorage.SearchContext.Builder(appContext, DATABASE).build(),
-                            ).awaitResult()
-                        } else {
-                            LocalStorage.createSearchSessionAsync(
-                                LocalStorage.SearchContext.Builder(appContext, DATABASE).build(),
-                            ).awaitResult()
-                        }
                         created.setSchemaAsync(schemaRequest(displayedBySystem = backendName() == BACKEND_PLATFORM)).awaitResult()
                         session = created
                         created
