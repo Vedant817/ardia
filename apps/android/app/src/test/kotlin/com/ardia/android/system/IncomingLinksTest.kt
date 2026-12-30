@@ -86,7 +86,7 @@ class IncomingLinksTest {
 
     @Test
     fun downloadsLinksOpenDownloadsUnlessIncognitoIsShownToAnUntrustedSender() {
-        assertEquals(LinkAction.Downloads, IncomingLinks.actionFor(SystemLink.Downloads, LinkSource.System, state))
+        assertEquals(LinkAction.Tray(""), IncomingLinks.actionFor(SystemLink.Downloads, LinkSource.System, state))
         assertEquals(LinkAction.None, IncomingLinks.actionFor(SystemLink.Downloads, LinkSource.System, state.copy(incognitoShown = true)))
         assertEquals(LinkAction.Downloads, IncomingLinks.actionFor(SystemLink.Downloads, LinkSource.Extension, state.copy(incognitoShown = true)))
         assertEquals(LinkAction.Downloads, IncomingLinks.actionFor(SystemLink.Downloads, LinkSource.Shortcut, state.copy(incognitoShown = true)))
@@ -94,7 +94,8 @@ class IncomingLinksTest {
 
     @Test
     fun spaceLinksNeedACleanIdAndTrustWhenIncognitoIsShown() {
-        assertEquals(LinkAction.OpenSpace("space-1"), IncomingLinks.actionFor(SystemLink.Space("space-1"), LinkSource.System, state))
+        assertEquals(LinkAction.Tray(""), IncomingLinks.actionFor(SystemLink.Space("space-1"), LinkSource.System, state))
+        assertEquals(LinkAction.OpenSpace("space-1"), IncomingLinks.actionFor(SystemLink.Space("space-1"), LinkSource.Extension, state))
         assertEquals(LinkAction.None, IncomingLinks.actionFor(SystemLink.Space("../evil"), LinkSource.System, state))
         assertEquals(LinkAction.None, IncomingLinks.actionFor(SystemLink.Space("space-1"), LinkSource.System, state.copy(incognitoShown = true)))
         assertEquals(LinkAction.OpenSpace("space-1"), IncomingLinks.actionFor(SystemLink.Space("space-1"), LinkSource.Shortcut, state.copy(incognitoShown = true)))

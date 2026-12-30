@@ -56,6 +56,7 @@ class FloatRulesTest {
     fun floatScrollScriptFindsThePlayingVideo() {
         val script = FloatVideoScript.scrollPlayingVideo
         assertTrue("querySelectorAll('video')" in script)
+        assertTrue("contentDocument" in script)
         assertTrue("scrollIntoView" in script)
         assertTrue("block:'center'" in script)
     }

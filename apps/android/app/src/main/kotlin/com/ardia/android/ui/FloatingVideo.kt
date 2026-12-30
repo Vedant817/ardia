@@ -32,7 +32,7 @@ import com.ardia.phone.PageFrame
 
 internal object FloatVideoScript {
     const val scrollPlayingVideo =
-        "(()=>{const v=[...document.querySelectorAll('video')].find(v=>!v.paused&&!v.ended)||document.querySelector('video');if(!v)return 'none';v.scrollIntoView({block:'center'});return 'ok';})()"
+        "(()=>{const out=[];const seen=new Set();const stack=[document];while(stack.length){const d=stack.pop();if(!d||seen.has(d))continue;seen.add(d);try{out.push(...d.querySelectorAll('video'));d.querySelectorAll('iframe,frame').forEach(f=>{try{if(f.contentDocument)stack.push(f.contentDocument)}catch(e){}})}catch(e){}}const v=out.find(v=>!v.paused&&!v.ended)||out[0];if(!v)return 'none';v.scrollIntoView({block:'center'});return 'ok';})()"
 }
 
 @Composable

@@ -108,11 +108,16 @@ object IncomingLinks {
             state.syncEnabled -> LinkAction.Spaces
             else -> LinkAction.SyncSettings
         }
-        SystemLink.Downloads -> if (!state.incognitoShown || source.trusted) LinkAction.Downloads else LinkAction.None
+        SystemLink.Downloads -> when {
+            source.trusted -> LinkAction.Downloads
+            state.incognitoShown -> LinkAction.None
+            else -> LinkAction.Tray("")
+        }
         is SystemLink.Space -> when {
             !isCleanId(link.id) -> LinkAction.None
-            state.incognitoShown && !source.trusted -> LinkAction.None
-            else -> LinkAction.OpenSpace(link.id)
+            source.trusted -> LinkAction.OpenSpace(link.id)
+            state.incognitoShown -> LinkAction.None
+            else -> LinkAction.Tray("")
         }
     }
 
